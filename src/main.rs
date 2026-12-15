@@ -20,6 +20,11 @@ enum Commands {
         #[command(subcommand)]
         action: Option<Update>,
     },
+    /// Multi-site portfolio onboarding wizard & status (works outside a site repository).
+    Portfolio {
+        #[command(subcommand)]
+        action: Portfolio,
+    },
     /// Optional managed Search Console data, using your account API key.
     Cloud {
         #[command(subcommand)]
@@ -92,6 +97,36 @@ enum Update {
     Disable,
     Rollback,
 }
+#[derive(Subcommand)]
+enum Portfolio {
+    /// Auto-match all connected Search Console sites to local repos in one go.
+    Init {
+        /// Parent workspace folder containing your site repositories.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Custom output path (defaults to ~/.config/refreshagent/portfolio.toml).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Override RefreshAgent API base URL.
+        #[arg(long)]
+        api_url: Option<String>,
+        /// Comma-separated canonical domains to exclude (e.g. site1.com,site2.com).
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Non-interactive mode: accept all matched sites automatically.
+        #[arg(long)]
+        yes: bool,
+        /// Preview matched sites without writing any files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show the saved portfolio manifest and verify local paths exist.
+    Status {
+        /// Custom manifest path (defaults to ~/.config/refreshagent/portfolio.toml).
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+}
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(Commands::Update { action }) = &cli.command {
@@ -109,6 +144,27 @@ fn main() -> Result<()> {
                 "{:?}",
                 refreshagent::update::check(false, matches!(action, Some(Update::Check)))?
             ),
+        }
+        return Ok(());
+    }
+    if let Some(Commands::Portfolio { action }) = &cli.command {
+        match action {
+            Portfolio::Init {
+                root,
+                output,
+                api_url,
+                exclude,
+                yes,
+                dry_run,
+            } => refreshagent::portfolio::run_init(refreshagent::portfolio::InitOptions {
+                root: root.clone(),
+                output: output.clone(),
+                api_url: api_url.clone(),
+                exclude: exclude.clone(),
+                yes: *yes,
+                dry_run: *dry_run,
+            })?,
+            Portfolio::Status { path } => refreshagent::portfolio::run_status(path.clone())?,
         }
         return Ok(());
     }
@@ -134,7 +190,7 @@ fn main() -> Result<()> {
     }
     let root = config::repo_root(&cli.project)?;
     match cli.command {
-        Some(Commands::Update { .. }) => unreachable!(),
+        Some(Commands::Update { .. }) | Some(Commands::Portfolio { .. }) => unreachable!(),
         None => ui::dashboard(&root)?,
         Some(Commands::Cloud { action }) => match action {
             Cloud::Connect { property, mapping } => {

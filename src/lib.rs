@@ -3,6 +3,7 @@ compile_error!("RefreshAgent currently supports macOS and Linux only");
 pub mod agent;
 pub mod cloud;
 pub mod config;
+pub mod portfolio;
 pub mod runner;
 pub mod scan;
 pub mod service;

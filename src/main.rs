@@ -126,6 +126,45 @@ enum Portfolio {
         #[arg(long)]
         path: Option<PathBuf>,
     },
+    /// Sync Cloud AI subscription pools and show due workstreams across your portfolio.
+    Sync {
+        /// Custom manifest path (defaults to ~/.config/refreshagent/portfolio.toml).
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Override RefreshAgent API base URL.
+        #[arg(long)]
+        api_url: Option<String>,
+        /// Preview pool mappings without modifying portfolio.toml.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Lease due workstream(s) for mapped AI subscription pool(s), run local coding agent in an isolated worktree, and submit receipts.
+    Run {
+        /// Target a single Cloud agent pool slug (e.g. codex-plus); defaults to all locally mapped pools.
+        #[arg(long)]
+        pool: Option<String>,
+        /// Optional site canonical host or numeric site_id filter.
+        #[arg(long)]
+        site: Option<String>,
+        /// Optional specific workstream slug (e.g. data-uk-regions).
+        #[arg(long)]
+        workstream: Option<String>,
+        /// Delivery policy: review (default), commit, or pull_request.
+        #[arg(long, default_value = "review")]
+        delivery: String,
+        /// Per-run timeout in minutes (default 30).
+        #[arg(long, default_value_t = 30)]
+        timeout_minutes: u64,
+        /// Custom manifest path (defaults to ~/.config/refreshagent/portfolio.toml).
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Override RefreshAgent API base URL.
+        #[arg(long)]
+        api_url: Option<String>,
+        /// Preview due workstreams and local surface checks without leasing or editing files.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -165,6 +204,34 @@ fn main() -> Result<()> {
                 dry_run: *dry_run,
             })?,
             Portfolio::Status { path } => refreshagent::portfolio::run_status(path.clone())?,
+            Portfolio::Sync {
+                path,
+                api_url,
+                dry_run,
+            } => refreshagent::fleet::run_sync(refreshagent::fleet::SyncOptions {
+                path: path.clone(),
+                api_url: api_url.clone(),
+                dry_run: *dry_run,
+            })?,
+            Portfolio::Run {
+                pool,
+                site,
+                workstream,
+                delivery,
+                timeout_minutes,
+                path,
+                api_url,
+                dry_run,
+            } => refreshagent::fleet::run_fleet(refreshagent::fleet::FleetRunOptions {
+                path: path.clone(),
+                api_url: api_url.clone(),
+                pool: pool.clone(),
+                site: site.clone(),
+                workstream: workstream.clone(),
+                delivery: delivery.clone(),
+                timeout_minutes: *timeout_minutes,
+                dry_run: *dry_run,
+            })?,
         }
         return Ok(());
     }

@@ -65,6 +65,21 @@ pub struct CloudSite {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LocalPoolConfig {
+    /// Local coding-agent adapter: "codex" | "claude" | "antigravity"
+    pub adapter: String,
+    /// Optional explicit executable path on this machine (never supplied by Cloud).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+}
+
+fn default_max_concurrent() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PortfolioManifest {
     pub version: u32,
     pub generated_at: String,
@@ -72,6 +87,8 @@ pub struct PortfolioManifest {
     pub workspace_root: String,
     #[serde(default)]
     pub detected_agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pools: BTreeMap<String, LocalPoolConfig>,
     #[serde(default)]
     pub sites: Vec<MappedSite>,
 }
@@ -157,7 +174,7 @@ pub fn parse_env_file(contents: &str) -> BTreeMap<String, String> {
     map
 }
 
-fn load_credentials(
+pub(crate) fn load_credentials(
     api_url_override: Option<&str>,
     yes: bool,
     dry_run: bool,
@@ -172,8 +189,16 @@ fn load_credentials(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| env::var("REFRESHAGENT_API_URL").ok().filter(|s| !s.trim().is_empty()))
-        .or_else(|| env::var("REFRESHAGENT_URL").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            env::var("REFRESHAGENT_API_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            env::var("REFRESHAGENT_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .or_else(|| file_vars.get("REFRESHAGENT_API_URL").cloned())
         .or_else(|| file_vars.get("REFRESHAGENT_URL").cloned())
         .unwrap_or_else(|| DEFAULT_API_URL.to_string());
@@ -210,9 +235,7 @@ fn load_credentials(
         if let Some(parent) = env_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = format!(
-            "REFRESHAGENT_API_URL=\"{api_url}\"\nREFRESHAGENT_API_KEY=\"{key}\"\n"
-        );
+        let body = format!("REFRESHAGENT_API_URL=\"{api_url}\"\nREFRESHAGENT_API_KEY=\"{key}\"\n");
         fs::write(&env_path, body)?;
         #[cfg(unix)]
         {
@@ -331,7 +354,10 @@ fn detect_stack(dir: &Path) -> (String, Option<String>) {
 
 pub fn scan_workspace(root: &Path) -> Result<Vec<LocalRepoCandidate>> {
     if !root.is_dir() {
-        bail!("Workspace root does not exist or is not a directory: {}", root.display());
+        bail!(
+            "Workspace root does not exist or is not a directory: {}",
+            root.display()
+        );
     }
 
     let mut candidates = Vec::new();
@@ -397,10 +423,7 @@ pub fn match_site_to_repo<'a>(
     site: &CloudSite,
     candidates: &'a [LocalRepoCandidate],
 ) -> Option<(&'a LocalRepoCandidate, &'static str)> {
-    let host = site
-        .canonical_host
-        .trim()
-        .to_ascii_lowercase();
+    let host = site.canonical_host.trim().to_ascii_lowercase();
     let host_no_www = host.strip_prefix("www.").unwrap_or(&host);
     let apex = host_no_www.split('.').next().unwrap_or(host_no_www);
     let norm_host = normalize_token(host_no_www);
@@ -484,7 +507,10 @@ pub fn run_init(opts: InitOptions) -> Result<()> {
         overview.summary.total_impressions_28d
     );
 
-    println!("Scanning local repositories under {}...", workspace_root.display());
+    println!(
+        "Scanning local repositories under {}...",
+        workspace_root.display()
+    );
     let candidates = scan_workspace(&workspace_root)?;
     let detected_agents = detect_local_agents();
 
@@ -589,12 +615,19 @@ pub fn run_init(opts: InitOptions) -> Result<()> {
         .map(|r| r.mapped.clone())
         .collect();
 
+    let existing_pools = fs::read_to_string(&output_path)
+        .ok()
+        .and_then(|raw| toml::from_str::<PortfolioManifest>(&raw).ok())
+        .map(|m| m.pools)
+        .unwrap_or_default();
+
     let manifest = PortfolioManifest {
         version: 1,
         generated_at: Utc::now().to_rfc3339(),
         api_url: api_url.clone(),
         workspace_root: workspace_root.display().to_string(),
         detected_agents: detected_agents.clone(),
+        pools: existing_pools,
         sites: selected_sites,
     };
 
@@ -704,13 +737,20 @@ mod tests {
         // 1. Exact folder name match
         let d1 = root.join("winchesteruk");
         fs::create_dir_all(&d1).unwrap();
-        fs::write(d1.join("Cargo.toml"), "[package]\nname = \"winchesteruk\"\n").unwrap();
+        fs::write(
+            d1.join("Cargo.toml"),
+            "[package]\nname = \"winchesteruk\"\n",
+        )
+        .unwrap();
 
         // 2. Non-obvious folder name matched via README domain hint
         let d2 = root.join("spain-driving-theory");
         fs::create_dir_all(&d2).unwrap();
-        fs::write(d2.join("README.md"), "# DGT Test\nLive at https://dgttestinenglish.com\n")
-            .unwrap();
+        fs::write(
+            d2.join("README.md"),
+            "# DGT Test\nLive at https://dgttestinenglish.com\n",
+        )
+        .unwrap();
         fs::write(d2.join("package.json"), "{\"name\":\"dgt\"}").unwrap();
 
         // 3. CNAME exact match
@@ -779,6 +819,7 @@ mod tests {
             api_url: "https://refreshagent.com".into(),
             workspace_root: "/home/dunc/Active_Code".into(),
             detected_agents: vec!["codex".into(), "claude".into()],
+            pools: BTreeMap::new(),
             sites: vec![MappedSite {
                 site_id: 732,
                 canonical_host: "winchesteruk.com".into(),

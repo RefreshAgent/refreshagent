@@ -451,8 +451,15 @@ fn approved_setup_joins_every_step_and_is_safe_to_repeat() {
         "--yes",
         "--approve-schedule",
     ];
+    // An outdated saved key must be replaced by the one that setup actually used.
+    let key = w.dir.path().join("config/refreshagent/env");
+    fs::create_dir_all(key.parent().unwrap()).unwrap();
+    fs::write(&key, "OTHER=kept\nREFRESHAGENT_API_KEY=\"ra_old\"\n").unwrap();
     let out = w.run(&args);
     assert!(out.status.success(), "{}", text(&out));
+    let saved_key = fs::read_to_string(&key).unwrap();
+    assert!(saved_key.contains("ra_test") && !saved_key.contains("ra_old"));
+    assert!(saved_key.contains("OTHER=kept"));
     let pools = w.sent("agent-pools");
     assert_eq!(pools.len(), 2);
     assert!(pools.iter().all(|p| p["daily_run_cap"] == 1));
@@ -462,7 +469,6 @@ fn approved_setup_joins_every_step_and_is_safe_to_repeat() {
 
     let saved = fs::read_to_string(w.manifest()).unwrap();
     assert!(saved.contains("[schedule]") && saved.contains("[pools.codex]"));
-    let key = w.dir.path().join("config/refreshagent/env");
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(
         fs::metadata(key).unwrap().permissions().mode() & 0o777,

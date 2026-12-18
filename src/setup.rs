@@ -541,7 +541,7 @@ pub fn run(opts: SetupOptions) -> Result<()> {
     println!(
         "  A background timer checks every 30 minutes. The first run can start within minutes."
     );
-    if !portfolio::credentials_stored() {
+    if !portfolio::credentials_stored(&api_key) {
         println!(
             "  Your API key will be saved to {} (readable only by you) so the timer can use it.",
             portfolio::default_env_path()?.display()
@@ -565,7 +565,7 @@ pub fn run(opts: SetupOptions) -> Result<()> {
 
     // Check the scheduler first, so a failure here leaves nothing half created in Cloud.
     service::portfolio_preflight()?;
-    if !portfolio::credentials_stored() {
+    if !portfolio::credentials_stored(&api_key) {
         portfolio::store_credentials(&api_url, &api_key)?;
     }
     for p in &plan.pools {

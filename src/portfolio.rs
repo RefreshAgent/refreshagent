@@ -289,11 +289,16 @@ pub(crate) fn load_credentials(
     Ok((api_url, key))
 }
 
-/// True when a background service, which does not see your shell variables, can sign in.
-pub fn credentials_stored() -> bool {
+/// True when a background service, which does not see your shell variables, will sign in
+/// with this same key. An older saved key must not be left for the service to use.
+pub fn credentials_stored(key: &str) -> bool {
     default_env_path()
         .and_then(|p| Ok(fs::read_to_string(p)?))
-        .is_ok_and(|raw| parse_env_file(&raw).contains_key("REFRESHAGENT_API_KEY"))
+        .is_ok_and(|raw| {
+            parse_env_file(&raw)
+                .get("REFRESHAGENT_API_KEY")
+                .is_some_and(|saved| saved == key)
+        })
 }
 
 /// Save the key with owner-only access, keeping any other settings already in the file.

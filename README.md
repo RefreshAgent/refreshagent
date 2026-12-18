@@ -57,6 +57,45 @@ Onboarding discovers the framework and likely content folders, then asks for the
 site URL, content source, writable roots, agent, validation command, delivery
 policy and schedule. Review is the default delivery policy.
 
+## Several sites: one command
+
+From the folder that contains your site repositories:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/RefreshAgent/refreshagent/main/install.sh | sh -s -- --setup
+```
+
+Already installed? Run `refreshagent setup`, or `refreshagent setup --dry-run` to see the
+plan without changing anything. Setup needs a RefreshAgent account. It:
+
+1. signs in with your API key;
+2. matches your connected sites to local repositories;
+3. finds Codex, Claude Code and Antigravity on this machine;
+4. suggests which sites to work on, how often, and with which AI;
+5. asks you to approve recurring runs;
+6. creates the AI pools and workstreams in RefreshAgent, then installs a background timer.
+
+Nothing recurring is created until you approve. Use `--map example.com=~/sites/example` to
+correct a repository match, and `--validate example.com='npm test'` when setup cannot tell how to
+check a site's changes. Without a terminal, use `--yes --approve-schedule`.
+
+Change cadence, priorities and budgets in RefreshAgent. These limits stay on your machine,
+and RefreshAgent cannot widen them: which sites and AI pools may run, and how work is delivered.
+
+```sh
+refreshagent portfolio status            # readiness, waiting reasons and the last check
+refreshagent portfolio pause             # or: resume
+refreshagent portfolio resolve RUN_ID    # after you review a run
+refreshagent portfolio service uninstall
+```
+
+Every run uses a separate Git worktree. The validation command must pass on the unmodified
+checkout before any AI usage, and again after the change. Changes outside the surface declared
+in `refreshagent.toml` are not delivered; neither are changes to environment files, GitHub
+workflows or agent instructions. A failed run
+is repaired automatically at the next check that has budget. A site waits while a run needs review, after three failed
+runs in a row, or while its checkout has uncommitted changes.
+
 ## Headless use
 
 ```sh

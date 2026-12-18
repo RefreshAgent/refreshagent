@@ -8,5 +8,6 @@ pub mod portfolio;
 pub mod runner;
 pub mod scan;
 pub mod service;
+pub mod setup;
 pub mod ui;
 pub mod update;

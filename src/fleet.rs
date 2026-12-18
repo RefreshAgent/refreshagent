@@ -12,20 +12,24 @@
 //! - Local `portfolio.toml` and per-repo `refreshagent.toml` / `.refreshagent/config.toml` remain
 //!   authoritative for which repos, adapters, executables, and writable surfaces may run.
 //! - Cloud never supplies shell commands or binary paths.
+//! - Local readiness (clean checkout, declared surface, passing baseline validation, no
+//!   unreviewed run) is checked *before* a lease is taken, so a broken checkout never costs
+//!   a subscription run or leaves a repair blocker in Cloud.
+//! - Changed files are checked against the permitted paths after the agent exits. The
+//!   prompt alone is never treated as enforcement.
 
 use crate::{
     agent,
     config::{self, Config},
-    portfolio::{
-        default_portfolio_path, load_credentials, LocalPoolConfig, MappedSite, PortfolioManifest,
-    },
+    portfolio::{load_credentials, LocalPoolConfig, MappedSite, PortfolioManifest},
     runner,
 };
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
     process::Command,
@@ -33,6 +37,9 @@ use std::{
 };
 
 const MAX_API_BYTES: u64 = 5_000_000;
+const VALIDATION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MAX_CONSECUTIVE_FAILURES: usize = 3;
+const BASELINE_RETRY_SECONDS: u64 = 24 * 3600;
 
 // ============================================================================
 // Cloud API Types (mirroring RefreshAgent Cloud Stage 1 contract)
@@ -376,7 +383,7 @@ fn build_client() -> Result<reqwest::blocking::Client> {
         .build()?)
 }
 
-fn read_bounded_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn read_bounded_json<T: serde::de::DeserializeOwned>(
     response: reqwest::blocking::Response,
     endpoint: &str,
 ) -> Result<T> {
@@ -451,7 +458,7 @@ fn fetch_task_evidence_raw(
 fn submit_work_receipt(
     api_url: &str,
     api_key: &str,
-    req: &SubmitWorkReceiptRequest,
+    req: &serde_json::Value,
 ) -> Result<WorkReceiptResponse> {
     let endpoint = format!("{api_url}/api/external-agent/work-receipts");
     let resp = build_client()?
@@ -542,18 +549,7 @@ pub struct SyncOptions {
 }
 
 pub fn run_sync(opts: SyncOptions) -> Result<()> {
-    let manifest_path = match opts.path {
-        Some(p) => p,
-        None => default_portfolio_path()?,
-    };
-    if !manifest_path.exists() {
-        bail!(
-            "No portfolio manifest found at {}. Run `refreshagent portfolio init --root ~/Active_Code` first.",
-            manifest_path.display()
-        );
-    }
-    let mut manifest: PortfolioManifest = toml::from_str(&fs::read_to_string(&manifest_path)?)
-        .with_context(|| format!("Invalid portfolio manifest at {}", manifest_path.display()))?;
+    let (manifest_path, mut manifest) = PortfolioManifest::load(opts.path)?;
 
     let api_override = opts.api_url.as_deref().or(Some(manifest.api_url.as_str()));
     let (api_url, api_key) = load_credentials(api_override, true, opts.dry_run)?;
@@ -639,9 +635,7 @@ pub fn run_sync(opts: SyncOptions) -> Result<()> {
     }
 
     if added_pools > 0 && !opts.dry_run {
-        let tmp = manifest_path.with_extension("toml.tmp");
-        fs::write(&tmp, toml::to_string_pretty(&manifest)?)?;
-        fs::rename(&tmp, &manifest_path)?;
+        manifest.save(&manifest_path)?;
         println!();
         println!(
             "Saved {added_pools} newly mapped local pool(s) to {}.",
@@ -659,7 +653,285 @@ pub fn run_sync(opts: SyncOptions) -> Result<()> {
 }
 
 // ============================================================================
-// Subcommand 2: `refreshagent portfolio run`
+// Changed-path enforcement
+// ============================================================================
+
+fn segment_matches(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some((b'*', rest)) => (0..=text.len()).any(|i| segment_matches(rest, &text[i..])),
+        Some((b'?', rest)) => !text.is_empty() && segment_matches(rest, &text[1..]),
+        Some((c, rest)) => text.first() == Some(c) && segment_matches(rest, &text[1..]),
+    }
+}
+
+fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
+    match pattern.split_first() {
+        // A directory pattern covers everything below it.
+        None => true,
+        Some((&"**", rest)) => (0..=path.len()).any(|i| segments_match(rest, &path[i..])),
+        Some((seg, rest)) => path.first().is_some_and(|p| {
+            segment_matches(seg.as_bytes(), p.as_bytes()) && segments_match(rest, &path[1..])
+        }),
+    }
+}
+
+/// Files an unattended run may never change, whatever the declared surface says.
+fn protected_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let top = path.split('/').next().unwrap_or(path);
+    name.starts_with(".env")
+        || ["AGENTS.md", "CLAUDE.md", "refreshagent.toml", ".gitmodules"].contains(&name)
+        || [".github", ".refreshagent", ".claude", ".codex", ".git"].contains(&top)
+}
+
+/// Empty `allowed` means no surface is declared: the repository minus protected files.
+pub fn path_permitted(path: &str, allowed: &[String]) -> bool {
+    if protected_path(path) {
+        return false;
+    }
+    if allowed.is_empty() {
+        return true;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    allowed.iter().any(|raw| {
+        let pattern: Vec<&str> = raw
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .split('/')
+            .collect();
+        pattern != [""] && segments_match(&pattern, &segments)
+    })
+}
+
+/// Stage everything in the isolated worktree and return an exact content snapshot.
+fn snapshot(worktree: &Path) -> Result<String> {
+    runner::git(worktree, &["add", "--all"])?;
+    runner::git(worktree, &["write-tree"])
+}
+
+fn scope_violation(worktree: &Path, allowed: &[String]) -> Result<Option<String>> {
+    let names = runner::git(
+        worktree,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "HEAD",
+        ],
+    )?;
+    for path in names.split('\0').filter(|p| !p.is_empty()) {
+        if !path_permitted(path, allowed) {
+            return Ok(Some(format!("Change outside permitted paths: {path}")));
+        }
+        if fs::symlink_metadata(worktree.join(path)).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Ok(Some(format!("Symlink changes are forbidden: {path}")));
+        }
+    }
+    Ok(None)
+}
+
+// ============================================================================
+// Local fleet run history
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetRecord {
+    pub id: String,
+    pub canonical_host: String,
+    pub workstream: String,
+    pub pool: String,
+    pub started: u64,
+    #[serde(default)]
+    pub finished: Option<u64>,
+    /// running | review | committed | pull_request | no_change | failed | blocked |
+    /// baseline_failed | accepted | dismissed
+    pub status: String,
+    #[serde(default)]
+    pub detail: String,
+    pub worktree: PathBuf,
+    pub branch: String,
+    /// Receipt that Cloud has not acknowledged yet. Resent on the next run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsent_receipt: Option<serde_json::Value>,
+}
+
+fn save_record(repo: &Path, record: &FleetRecord) -> Result<()> {
+    let dir = runner::state_dir(repo)?.join("runs").join(&record.id);
+    fs::create_dir_all(&dir)?;
+    let tmp = dir.join("fleet.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(record)?)?;
+    fs::rename(tmp, dir.join("fleet.json"))?;
+    Ok(())
+}
+
+/// Newest first.
+pub fn fleet_history(repo: &Path) -> Result<Vec<FleetRecord>> {
+    let dir = runner::state_dir(repo)?.join("runs");
+    if !dir.exists() {
+        return Ok(vec![]);
+    }
+    let mut records = vec![];
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path().join("fleet.json");
+        if path.exists() {
+            records.push(
+                serde_json::from_slice::<FleetRecord>(&fs::read(&path)?)
+                    .with_context(|| format!("Unreadable run record {}", path.display()))?,
+            );
+        }
+    }
+    records.sort_by(|a, b| b.started.cmp(&a.started).then(b.id.cmp(&a.id)));
+    Ok(records)
+}
+
+fn repo_lock(repo: &Path) -> Result<File> {
+    let state = runner::state_dir(repo)?;
+    fs::create_dir_all(&state)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(state.join("worker.lock"))?;
+    lock.try_lock_exclusive()
+        .context("Another RefreshAgent run is active for this repository")?;
+    Ok(lock)
+}
+
+/// Start from the newest published commit when the local branch is simply behind it.
+/// The user's checkout is not moved. Offline, diverged or unpublished work uses HEAD.
+fn newest_start(repo: &Path) -> String {
+    let newer = || -> Result<String> {
+        let mut fetch = Command::new("git");
+        fetch
+            .args(["fetch", "--quiet"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .current_dir(repo);
+        let log = runner::state_dir(repo)?.join("fetch.log");
+        agent::execute(fetch, Duration::from_secs(120), &log, None)?;
+        runner::git(
+            repo,
+            &["merge-base", "--is-ancestor", "HEAD", "@{upstream}"],
+        )?;
+        Ok(runner::git(repo, &["rev-parse", "@{upstream}"])?
+            .trim()
+            .to_string())
+    };
+    newer().unwrap_or_else(|_| "HEAD".into())
+}
+
+fn validation_command(site: &MappedSite) -> Option<String> {
+    Config::load(Path::new(&site.local_path))
+        .ok()
+        .and_then(|c| c.validation.into_iter().next())
+        .or_else(|| site.suggested_test_cmd.clone())
+}
+
+/// Why this site cannot run right now, judged only from local state.
+pub fn local_blocker(
+    site: &MappedSite,
+    surface_hint: Option<&str>,
+    scheduled: bool,
+) -> Result<Option<String>> {
+    let repo = Path::new(&site.local_path);
+    if !repo.is_dir() {
+        return Ok(Some(format!("repository not found at {}", repo.display())));
+    }
+    if let SurfaceCheck::Blocked { reason } = check_local_surface_policy(repo, surface_hint) {
+        return Ok(Some(reason));
+    }
+    if !runner::git(repo, &["status", "--porcelain", "--untracked-files=no"])?
+        .trim()
+        .is_empty()
+    {
+        return Ok(Some("repository has uncommitted tracked changes".into()));
+    }
+    let history = fleet_history(repo)?;
+    if let Some(run) = history.iter().find(|r| r.status == "running") {
+        return Ok(Some(format!(
+            "run {} was interrupted; inspect it, then `refreshagent portfolio resolve {}`",
+            run.id, run.id
+        )));
+    }
+    if !scheduled {
+        return Ok(None);
+    }
+    if validation_command(site).is_none() {
+        return Ok(Some(format!(
+            "no validation command; rerun setup with --validate {}='your test command'",
+            site.canonical_host
+        )));
+    }
+    if let Some(expected) = site.default_branch.as_deref() {
+        let current = runner::git(repo, &["branch", "--show-current"])?;
+        if current.trim() != expected {
+            return Ok(Some(format!(
+                "checkout is on '{}', expected '{expected}'",
+                current.trim()
+            )));
+        }
+    }
+    if let Some(run) = history.iter().find(|r| r.status == "review") {
+        return Ok(Some(format!(
+            "run {} is waiting for your review; then `refreshagent portfolio resolve {}`",
+            run.id, run.id
+        )));
+    }
+    if history
+        .iter()
+        .take_while(|r| ["failed", "blocked"].contains(&r.status.as_str()))
+        .count()
+        >= MAX_CONSECUTIVE_FAILURES
+    {
+        return Ok(Some(format!(
+            "stopped after {MAX_CONSECUTIVE_FAILURES} failed runs; inspect them, then resolve the latest"
+        )));
+    }
+    if let Some(run) = history.first().filter(|r| {
+        r.status == "baseline_failed"
+            && runner::now().saturating_sub(r.started) < BASELINE_RETRY_SECONDS
+    }) {
+        return Ok(Some(format!(
+            "validation already fails without any change ({}); retrying daily",
+            run.detail
+        )));
+    }
+    Ok(None)
+}
+
+pub fn resolve_run(path: Option<PathBuf>, id: &str, status: &str) -> Result<()> {
+    if !["accepted", "dismissed"].contains(&status) {
+        bail!("--status must be accepted or dismissed");
+    }
+    let (_, manifest) = PortfolioManifest::load(path)?;
+    for site in &manifest.sites {
+        let repo = Path::new(&site.local_path);
+        if !repo.is_dir() {
+            continue;
+        }
+        let Some(mut record) = fleet_history(repo)?.into_iter().find(|r| r.id == id) else {
+            continue;
+        };
+        let _lock = repo_lock(repo)?;
+        record.status = status.into();
+        record.finished.get_or_insert(runner::now());
+        save_record(repo, &record)?;
+        println!(
+            "Marked {id} ({}) as {status}. Nothing was merged or deleted; worktree: {}",
+            record.canonical_host,
+            record.worktree.display()
+        );
+        return Ok(());
+    }
+    bail!("No run '{id}' found in the mapped repositories")
+}
+
+// ============================================================================
+// Subcommands: `refreshagent portfolio run` and `refreshagent portfolio tick`
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -674,444 +946,674 @@ pub struct FleetRunOptions {
     pub dry_run: bool,
 }
 
-pub fn run_fleet(opts: FleetRunOptions) -> Result<()> {
-    if !["review", "commit", "pull_request"].contains(&opts.delivery.as_str()) {
-        bail!("--delivery must be one of: review, commit, pull_request");
-    }
-    let manifest_path = match opts.path {
-        Some(p) => p,
-        None => default_portfolio_path()?,
-    };
-    if !manifest_path.exists() {
-        bail!(
-            "No portfolio manifest found at {}. Run `refreshagent portfolio init` first.",
-            manifest_path.display()
-        );
-    }
-    let manifest: PortfolioManifest = toml::from_str(&fs::read_to_string(&manifest_path)?)
-        .with_context(|| format!("Invalid portfolio manifest at {}", manifest_path.display()))?;
+struct Fleet {
+    api_url: String,
+    api_key: String,
+    manifest: PortfolioManifest,
+    site: Option<i32>,
+    workstream: Option<String>,
+    delivery: String,
+    timeout: Duration,
+    scheduled: bool,
+}
 
+/// Written after every scheduled check so `portfolio status` can show what happened.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TickState {
+    pub checked_at: String,
+    pub ok: bool,
+    pub results: Vec<String>,
+}
+
+pub fn tick_state_path(manifest: &Path) -> PathBuf {
+    manifest.with_extension("last-tick.json")
+}
+
+pub fn run_fleet(opts: FleetRunOptions) -> Result<()> {
+    crate::portfolio::validate_delivery(&opts.delivery)?;
+    let (manifest_path, manifest) = PortfolioManifest::load(opts.path)?;
     let api_override = opts.api_url.as_deref().or(Some(manifest.api_url.as_str()));
     let (api_url, api_key) = load_credentials(api_override, true, opts.dry_run)?;
 
-    let target_pools: Vec<(String, LocalPoolConfig)> = if let Some(ref pslug) = opts.pool {
-        let key = pslug.trim().to_ascii_lowercase();
-        let cfg = manifest.pools.get(&key).cloned().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Pool '{key}' is not mapped in {}. Run `refreshagent portfolio sync` or add [pools.{key}] locally.",
-                manifest_path.display()
-            )
-        })?;
-        vec![(key, cfg)]
-    } else {
-        if manifest.pools.is_empty() {
-            bail!(
-                "No [pools.*] configured in {}. Run `refreshagent portfolio sync` first.",
-                manifest_path.display()
-            );
+    let pools: Vec<String> = match opts.pool {
+        Some(ref slug) => {
+            let key = slug.trim().to_ascii_lowercase();
+            if !manifest.pools.contains_key(&key) {
+                bail!(
+                    "Pool '{key}' is not mapped in {}. Run `refreshagent portfolio sync` or add [pools.{key}] locally.",
+                    manifest_path.display()
+                );
+            }
+            vec![key]
         }
-        manifest
-            .pools
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+        None if manifest.pools.is_empty() => bail!(
+            "No [pools.*] configured in {}. Run `refreshagent setup` first.",
+            manifest_path.display()
+        ),
+        None => manifest.pools.keys().cloned().collect(),
     };
-
-    let explicit_site_id = opts
+    let site = opts
         .site
         .as_deref()
+        .map(str::trim)
         .map(|needle| {
-            if let Ok(id) = needle.trim().parse::<i32>() {
-                return Ok(id);
-            }
             manifest
                 .sites
                 .iter()
-                .find(|s| s.canonical_host.eq_ignore_ascii_case(needle.trim()))
+                .find(|s| {
+                    s.canonical_host.eq_ignore_ascii_case(needle) || s.site_id.to_string() == needle
+                })
                 .map(|s| s.site_id)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Site '{}' not found in {}.",
-                        needle,
-                        manifest_path.display()
-                    )
+                .with_context(|| {
+                    format!("Site '{needle}' not found in {}.", manifest_path.display())
                 })
         })
         .transpose()?;
+    let fleet = Fleet {
+        api_url,
+        api_key,
+        manifest,
+        site,
+        workstream: opts.workstream,
+        delivery: opts.delivery,
+        timeout: Duration::from_secs(opts.timeout_minutes.saturating_mul(60)),
+        scheduled: false,
+    };
 
-    // Dry-run inspects due workstreams without acquiring leases or mutating anything.
     if opts.dry_run {
-        let alloc = fetch_portfolio_allocation(&api_url, &api_key)?;
-        println!("Dry run — due workstreams matching local pools:");
-        let mut matched = 0usize;
-        for (pool_slug, pool_cfg) in &target_pools {
-            let exe = resolve_local_executable(pool_cfg);
-            let due = alloc.next_due_workstreams.iter().find(|w| {
-                w.agent_pool_slug.as_deref() == Some(pool_slug.as_str())
-                    && explicit_site_id.map(|sid| w.site_id == sid).unwrap_or(true)
-                    && opts
-                        .workstream
-                        .as_deref()
-                        .map(|ws| w.slug.eq_ignore_ascii_case(ws))
-                        .unwrap_or(true)
-            });
-            match due {
-                Some(ws) => {
-                    matched += 1;
-                    let site_entry = manifest.sites.iter().find(|s| s.site_id == ws.site_id);
-                    let repo_info = site_entry
-                        .map(|s| s.local_path.as_str())
-                        .unwrap_or("UNMAPPED");
-                    let surface_status = site_entry
-                        .map(|s| {
-                            check_local_surface_policy(
-                                Path::new(&s.local_path),
-                                ws.surface_hint.as_deref(),
-                            )
-                        })
-                        .map(|c| match c {
-                            SurfaceCheck::Allowed { .. } => "allowed".to_string(),
-                            SurfaceCheck::Blocked { reason } => format!("BLOCKED ({reason})"),
-                        })
-                        .unwrap_or_else(|| "unmapped".into());
-                    println!(
-                        "  - pool={pool_slug} (adapter={}, cli={}) -> {} :: {} ({}) | repo={} | surface={}",
-                        pool_cfg.adapter,
-                        exe.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|e| format!("MISSING: {e}")),
-                        ws.canonical_host,
-                        ws.slug,
-                        ws.workstream_kind,
-                        repo_info,
-                        surface_status
-                    );
-                }
-                None => {
-                    println!("  - pool={pool_slug}: no due workstreams.");
-                }
-            }
-        }
-        if matched == 0 {
-            println!("No eligible due workstreams right now.");
+        let alloc = fetch_portfolio_allocation(&fleet.api_url, &fleet.api_key)?;
+        println!("Dry run — nothing is leased or edited.");
+        for slug in &pools {
+            fleet.preview(&alloc, slug)?;
         }
         return Ok(());
     }
 
-    for (pool_slug, pool_cfg) in target_pools {
-        let executable = resolve_local_executable(&pool_cfg)?;
-        let run_stamp = format!(
-            "{}-{}",
-            Utc::now().format("%Y%m%dT%H%M%SZ"),
-            std::process::id()
-        );
-        let idem_key = format!("cli-{pool_slug}-{run_stamp}");
-        let agent_id = format!("refreshagent-cli/{}", env!("CARGO_PKG_VERSION"));
+    let _lock = fleet_lock(&manifest_path)?;
+    let (results, ok) = fleet.execute(&pools)?;
+    for line in &results {
+        println!("{line}");
+    }
+    if !ok {
+        bail!("One or more pools failed; see the messages above.");
+    }
+    Ok(())
+}
 
-        let lease = lease_next_improvement(
-            &api_url,
-            &api_key,
-            &LeaseNextImprovementRequest {
-                site_id: explicit_site_id,
-                agent_id: agent_id.clone(),
-                idempotency_key: idem_key,
-                lease_seconds: Some(
-                    (opts.timeout_minutes.saturating_mul(60)).clamp(300, 7200) as i64
-                ),
-                workstream_slug: opts.workstream.clone(),
-                agent_pool_slug: Some(pool_slug.clone()),
-            },
-        )?;
+/// One scheduled check. Runs at most one workstream per approved pool, and only on sites
+/// and pools the user approved on this machine.
+pub fn run_tick(path: Option<PathBuf>) -> Result<()> {
+    let (manifest_path, manifest) = PortfolioManifest::load(path)?;
+    let Some(schedule) = manifest.schedule.clone() else {
+        bail!("Recurring runs are not approved on this machine. Run `refreshagent setup`.");
+    };
+    if schedule.paused {
+        println!("Schedule paused. Use `refreshagent portfolio resume` to continue.");
+        return Ok(());
+    }
+    crate::portfolio::validate_delivery(&schedule.delivery)?;
+    let _lock = fleet_lock(&manifest_path)?;
 
-        if lease.action == "no_op" {
-            println!("[{pool_slug}] no_op: {}", lease.reason);
-            continue;
+    let outcome = (|| {
+        let (api_url, api_key) = load_credentials(Some(&manifest.api_url), true, false)?;
+        let pools = schedule.pools.clone();
+        Fleet {
+            api_url,
+            api_key,
+            manifest,
+            site: None,
+            workstream: None,
+            delivery: schedule.delivery.clone(),
+            timeout: Duration::from_secs(schedule.timeout_minutes.saturating_mul(60)),
+            scheduled: true,
         }
+        .execute(&pools)
+    })();
+    let (results, ok) = match outcome {
+        Ok(v) => v,
+        Err(e) => (vec![format!("{e:#}")], false),
+    };
+    for line in &results {
+        println!("{line}");
+    }
+    let state_path = tick_state_path(&manifest_path);
+    let tmp = state_path.with_extension("tmp");
+    fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(&TickState {
+            checked_at: Utc::now().to_rfc3339(),
+            ok,
+            results,
+        })?,
+    )?;
+    fs::rename(tmp, state_path)?;
+    if !ok {
+        bail!("Scheduled check finished with errors.");
+    }
+    Ok(())
+}
 
-        let Some(site) = manifest.sites.iter().find(|s| s.site_id == lease.site_id) else {
-            let reason = format!(
-                "Site id {} ({}) is not mapped in local portfolio.toml.",
-                lease.site_id, lease.site_key
-            );
-            let _ = submit_work_receipt(
-                &api_url,
-                &api_key,
-                &SubmitWorkReceiptRequest {
-                    site_id: lease.site_id,
-                    external_run_id: format!("fleet-{run_stamp}"),
-                    task_id: lease.task_id,
-                    lease_id: lease.lease_id.clone(),
-                    contract_version: lease.contract_version,
-                    agent_identity: format!("{}:{}", pool_cfg.adapter, pool_slug),
-                    attempted_work: lease
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| "Unmapped local site".into()),
-                    delivery_status: "blocked".into(),
-                    test_status: None,
-                    commit_or_pr_ref: None,
-                    source_ids: vec![],
-                    follow_up: Some(reason.clone()),
-                },
-            );
-            println!("[{pool_slug}] blocked: {reason}");
-            continue;
+fn fleet_lock(manifest_path: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(manifest_path.with_extension("lock"))?;
+    lock.try_lock_exclusive()
+        .context("Another RefreshAgent portfolio run is active")?;
+    Ok(lock)
+}
+
+/// How an agent run ended, before it is written to local history and Cloud.
+struct Outcome {
+    local: &'static str,
+    receipt: &'static str,
+    tests: &'static str,
+    reference: Option<String>,
+    detail: String,
+}
+
+impl Outcome {
+    fn new(
+        local: &'static str,
+        receipt: &'static str,
+        tests: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            local,
+            receipt,
+            tests,
+            reference: None,
+            detail: detail.into(),
+        }
+    }
+    fn at(mut self, reference: String) -> Self {
+        self.reference = Some(reference);
+        self
+    }
+}
+
+impl Fleet {
+    fn approved(&self, site_id: i32) -> bool {
+        !self.scheduled
+            || self
+                .manifest
+                .schedule
+                .as_ref()
+                .is_some_and(|s| s.sites.contains(&site_id))
+    }
+
+    /// Due work for a pool. A manual run that names a site may also run work that is not
+    /// due, or a site that Cloud is holding for repair.
+    fn candidates<'a>(
+        &self,
+        alloc: &'a PortfolioAllocationResponse,
+        pool: &str,
+    ) -> Vec<&'a CloudWorkstreamSummary> {
+        let source: Vec<&CloudWorkstreamSummary> = if self.site.is_some() && !self.scheduled {
+            alloc
+                .sites
+                .iter()
+                .flat_map(|s| &s.workstreams)
+                .filter(|w| w.status == "active")
+                .collect()
+        } else {
+            alloc.next_due_workstreams.iter().collect()
         };
+        source
+            .into_iter()
+            .filter(|w| {
+                w.agent_pool_slug.as_deref() == Some(pool)
+                    && self.site.is_none_or(|id| id == w.site_id)
+                    && self
+                        .workstream
+                        .as_deref()
+                        .is_none_or(|slug| w.slug.eq_ignore_ascii_case(slug))
+                    && self.approved(w.site_id)
+            })
+            .collect()
+    }
 
-        let repo_path = PathBuf::from(&site.local_path);
-        if !repo_path.is_dir() {
-            bail!("Mapped repo path does not exist: {}", repo_path.display());
-        }
-
-        let allowed_paths =
-            match check_local_surface_policy(&repo_path, lease.surface_hint.as_deref()) {
-                SurfaceCheck::Allowed { allowed_paths } => allowed_paths,
-                SurfaceCheck::Blocked { reason } => {
-                    let _ = submit_work_receipt(
-                        &api_url,
-                        &api_key,
-                        &SubmitWorkReceiptRequest {
-                            site_id: lease.site_id,
-                            external_run_id: format!("fleet-policy-{run_stamp}"),
-                            task_id: lease.task_id,
-                            lease_id: lease.lease_id.clone(),
-                            contract_version: lease.contract_version,
-                            agent_identity: format!("{}:{}", pool_cfg.adapter, pool_slug),
-                            attempted_work: lease
-                                .title
-                                .clone()
-                                .unwrap_or_else(|| "Local surface policy block".into()),
-                            delivery_status: "blocked".into(),
-                            test_status: None,
-                            commit_or_pr_ref: None,
-                            source_ids: vec![],
-                            follow_up: Some(format!("blocked_local_policy: {reason}")),
-                        },
-                    );
-                    println!(
-                        "[{pool_slug}] blocked_local_policy on {}: {reason}",
-                        site.canonical_host
-                    );
-                    continue;
+    /// First candidate that is ready locally, plus the reasons others were passed over.
+    fn choose<'a>(
+        &self,
+        alloc: &'a PortfolioAllocationResponse,
+        pool: &str,
+    ) -> (
+        Option<(&'a CloudWorkstreamSummary, MappedSite)>,
+        Vec<String>,
+    ) {
+        let mut skipped = vec![];
+        for ws in self.candidates(alloc, pool) {
+            let reason = match self.manifest.sites.iter().find(|s| s.site_id == ws.site_id) {
+                None => "not mapped to a local repository".to_string(),
+                Some(site) => {
+                    match local_blocker(site, ws.surface_hint.as_deref(), self.scheduled) {
+                        Ok(None) => return (Some((ws, site.clone())), skipped),
+                        Ok(Some(reason)) => reason,
+                        Err(e) => format!("{e:#}"),
+                    }
                 }
             };
-
-        if !runner::git(
-            &repo_path,
-            &["status", "--porcelain", "--untracked-files=no"],
-        )?
-        .trim()
-        .is_empty()
-        {
-            println!(
-                "[{pool_slug}] skipping {}: repository has uncommitted tracked changes.",
-                site.canonical_host
-            );
-            continue;
+            skipped.push(format!("{} skipped: {reason}", ws.canonical_host));
         }
+        (None, skipped)
+    }
 
-        let evidence = fetch_task_evidence_raw(&api_url, &api_key, lease.site_id, lease.task_id);
-        let task_prompt = build_fleet_prompt(site, &lease, evidence.as_ref(), &allowed_paths);
+    fn preview(&self, alloc: &PortfolioAllocationResponse, pool: &str) -> Result<()> {
+        let cli = match self.manifest.pools.get(pool).map(resolve_local_executable) {
+            Some(Ok(p)) => p.display().to_string(),
+            Some(Err(e)) => format!("MISSING ({e})"),
+            None => "not mapped".into(),
+        };
+        let (next, skipped) = self.choose(alloc, pool);
+        for line in skipped {
+            println!("  [{pool}] {line}");
+        }
+        match (pool_capacity_blocker(alloc, pool), next) {
+            (Some(reason), _) => println!("  [{pool}] {reason}"),
+            (None, Some((ws, site))) => println!(
+                "  [{pool}] would run {} :: {} with {cli} in {}",
+                ws.canonical_host, ws.slug, site.local_path
+            ),
+            (None, None) => println!("  [{pool}] no workstream is ready to run."),
+        }
+        Ok(())
+    }
 
-        let state_dir = runner::state_dir(&repo_path)?;
-        let run_id = format!("fleet-{}-{}", runner::now(), std::process::id());
-        let run_dir = state_dir.join("runs").join(&run_id);
+    /// A failure in one pool never prevents the next pool from running.
+    fn execute(&self, pools: &[String]) -> Result<(Vec<String>, bool)> {
+        let _installation_lock = crate::update::execution_lock()?;
+        agent::reset_cancellation();
+        let mut results = self.resend_receipts();
+        let alloc = fetch_portfolio_allocation(&self.api_url, &self.api_key)?;
+        let mut ok = true;
+        for pool in pools {
+            if agent::cancelled() {
+                results.push("Cancelled before the remaining pools ran.".into());
+                ok = false;
+                break;
+            }
+            match self.run_pool(&alloc, pool) {
+                Ok(lines) => results.extend(lines.iter().map(|l| format!("[{pool}] {l}"))),
+                Err(e) => {
+                    ok = false;
+                    results.push(format!("[{pool}] error: {e:#}"));
+                }
+            }
+        }
+        Ok((results, ok))
+    }
+
+    fn resend_receipts(&self) -> Vec<String> {
+        let mut lines = vec![];
+        for site in &self.manifest.sites {
+            let repo = Path::new(&site.local_path);
+            for mut record in fleet_history(repo).unwrap_or_default() {
+                let Some(body) = record.unsent_receipt.take() else {
+                    continue;
+                };
+                // Receipts are idempotent on external_run_id, so a resend cannot double count.
+                match submit_work_receipt(&self.api_url, &self.api_key, &body)
+                    .and_then(|_| save_record(repo, &record))
+                {
+                    Ok(()) => lines.push(format!("Sent the saved receipt for {}.", record.id)),
+                    Err(e) => lines.push(format!("Receipt for {} still unsent: {e:#}", record.id)),
+                }
+            }
+        }
+        lines
+    }
+
+    fn run_pool(&self, alloc: &PortfolioAllocationResponse, pool: &str) -> Result<Vec<String>> {
+        let pool_cfg = self
+            .manifest
+            .pools
+            .get(pool)
+            .context("pool is not mapped on this machine")?;
+        let executable = resolve_local_executable(pool_cfg)?;
+        if let Some(reason) = pool_capacity_blocker(alloc, pool) {
+            return Ok(vec![reason]);
+        }
+        let (next, mut lines) = self.choose(alloc, pool);
+        match next {
+            Some((ws, site)) => {
+                lines.push(self.run_workstream(pool, pool_cfg, &executable, ws, &site)?)
+            }
+            None => lines.push("no workstream is ready to run".into()),
+        }
+        Ok(lines)
+    }
+
+    fn run_workstream(
+        &self,
+        pool: &str,
+        pool_cfg: &LocalPoolConfig,
+        executable: &Path,
+        ws: &CloudWorkstreamSummary,
+        site: &MappedSite,
+    ) -> Result<String> {
+        let repo = PathBuf::from(&site.local_path);
+        let _repo_lock = repo_lock(&repo)?;
+        let state = runner::state_dir(&repo)?;
+        let id = format!("fleet-{}-{}-{pool}", runner::now(), std::process::id());
+        let run_dir = state.join("runs").join(&id);
         fs::create_dir_all(&run_dir)?;
-        let worktree = state_dir.join("worktrees").join(&run_id);
-        fs::create_dir_all(worktree.parent().unwrap())?;
-        let branch = format!("refreshagent/{run_id}");
-        let base_head = runner::git(&repo_path, &["rev-parse", "HEAD"])?;
-
+        let worktree = state.join("worktrees").join(&id);
+        fs::create_dir_all(state.join("worktrees"))?;
+        let branch = format!("refreshagent/{id}");
+        let start = newest_start(&repo);
+        let base = runner::git(&repo, &["rev-parse", &start])?;
         runner::git(
-            &repo_path,
+            &repo,
             &[
                 "worktree",
                 "add",
                 "-b",
                 &branch,
                 worktree.to_str().context("Non UTF-8 worktree path")?,
-                "HEAD",
+                &start,
             ],
         )?;
+        let mut record = FleetRecord {
+            id: id.clone(),
+            canonical_host: site.canonical_host.clone(),
+            workstream: ws.slug.clone(),
+            pool: pool.into(),
+            started: runner::now(),
+            finished: None,
+            status: "running".into(),
+            detail: String::new(),
+            worktree: worktree.clone(),
+            branch: branch.clone(),
+            unsent_receipt: None,
+        };
+        save_record(&repo, &record)?;
+        let finish = |record: &mut FleetRecord, status: &str, detail: String| -> Result<()> {
+            record.status = status.into();
+            record.detail = detail;
+            record.finished = Some(runner::now());
+            save_record(&repo, record)
+        };
+        // Only for worktrees in which no agent has left any work.
+        let discard = || {
+            let _ = runner::git(
+                &repo,
+                &["worktree", "remove", "--force", &worktree.to_string_lossy()],
+            );
+            let _ = runner::git(&repo, &["branch", "-D", &branch]);
+        };
 
-        println!(
-            "[{pool_slug}] running {} :: {} via {} in {}",
-            site.canonical_host,
-            lease.workstream_slug.as_deref().unwrap_or("task"),
-            pool_cfg.adapter,
-            worktree.display()
-        );
-        fs::write(run_dir.join("task.txt"), &task_prompt)?;
-
-        agent::reset_cancellation();
-        let timeout = Duration::from_secs(opts.timeout_minutes.saturating_mul(60));
-        let cmd =
-            agent::command_for_adapter(&pool_cfg.adapter, &executable, &worktree, &task_prompt)?;
-        let exec_res = agent::execute(cmd, timeout, &run_dir.join("events.jsonl"), None);
-
-        let (delivery_status, test_status, commit_or_pr_ref, follow_up) = match exec_res {
-            Err(err) => (
-                "failed".to_string(),
-                Some("not_run".to_string()),
-                None,
-                Some(format!("Agent execution failed: {err}")),
-            ),
-            Ok(()) => {
-                if runner::git(&worktree, &["rev-parse", "HEAD"])?.trim() != base_head.trim() {
-                    (
-                        "blocked".to_string(),
-                        Some("not_run".to_string()),
-                        None,
-                        Some("Agent modified Git history; no delivery performed.".into()),
-                    )
+        // Prove the unmodified checkout passes before spending a lease or any model usage.
+        let validation = validation_command(site);
+        if let Some(ref cmd) = validation {
+            let checked = validate(cmd, &worktree, &run_dir.join("baseline.log")).and_then(|_| {
+                if runner::git(&worktree, &["status", "--porcelain"])?
+                    .trim()
+                    .is_empty()
+                {
+                    Ok(())
                 } else {
-                    let diff = runner::git(&worktree, &["status", "--porcelain"])?;
-                    if diff.trim().is_empty() {
-                        (
-                            "no_op".to_string(),
-                            Some("skipped".to_string()),
-                            None,
-                            Some("Agent left worktree clean (no worthwhile change).".into()),
-                        )
-                    } else {
-                        let validation_cmd = Config::load(&repo_path)
-                            .ok()
-                            .and_then(|c| c.validation.into_iter().next())
-                            .or_else(|| site.suggested_test_cmd.clone());
-                        let mut val_ok = true;
-                        let mut val_err = None;
-                        if let Some(ref vcmd) = validation_cmd {
-                            let mut c = Command::new("sh");
-                            c.args(["-c", vcmd]).current_dir(&worktree);
-                            if let Err(e) = agent::execute(
-                                c,
-                                Duration::from_secs(600),
-                                &run_dir.join("validation.log"),
-                                None,
-                            ) {
-                                val_ok = false;
-                                val_err = Some(format!("Validation `{vcmd}` failed: {e}"));
-                            }
-                        }
-                        if !val_ok {
-                            (
-                                "failed".to_string(),
-                                Some("failed".to_string()),
-                                None,
-                                val_err,
-                            )
-                        } else if opts.delivery == "review" {
-                            (
-                                "delivered".to_string(),
-                                Some(
-                                    if validation_cmd.is_some() {
-                                        "passed"
-                                    } else {
-                                        "skipped"
-                                    }
-                                    .into(),
-                                ),
-                                Some(format!("worktree:{branch}")),
-                                Some(format!("Ready for local review in {}", worktree.display())),
-                            )
-                        } else {
-                            let _ = runner::git(&worktree, &["add", "--all"]);
-                            let msg = format!(
-                                "seo({}): {}",
-                                lease.workstream_slug.as_deref().unwrap_or("fleet"),
-                                lease.title.as_deref().unwrap_or("improvement")
-                            );
-                            let commit_ok = runner::git(&worktree, &["commit", "-m", &msg]).is_ok();
-                            if !commit_ok {
-                                (
-                                    "failed".to_string(),
-                                    Some("passed".to_string()),
-                                    None,
-                                    Some("git commit failed in worktree.".into()),
-                                )
-                            } else if opts.delivery == "pull_request" {
-                                let pushed =
-                                    runner::git(&worktree, &["push", "-u", "origin", &branch])
-                                        .is_ok();
-                                let ref_str = if pushed {
-                                    let pr = Command::new("gh")
-                                        .args([
-                                            "pr",
-                                            "create",
-                                            "--head",
-                                            &branch,
-                                            "--title",
-                                            &msg,
-                                            "--body",
-                                            &format!(
-                                                "Automated RefreshAgent fleet run (`{}`).\n\nWorkstream: `{}`",
-                                                run_id,
-                                                lease.workstream_slug.as_deref().unwrap_or("task")
-                                            ),
-                                        ])
-                                        .current_dir(&worktree)
-                                        .output();
-                                    pr.ok()
-                                        .filter(|o| o.status.success())
-                                        .map(|o| {
-                                            String::from_utf8_lossy(&o.stdout).trim().to_string()
-                                        })
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or_else(|| format!("branch:{branch}"))
-                                } else {
-                                    format!("commit:{branch}")
-                                };
-                                (
-                                    "delivered".to_string(),
-                                    Some("passed".to_string()),
-                                    Some(ref_str),
-                                    None,
-                                )
-                            } else {
-                                (
-                                    "delivered".to_string(),
-                                    Some("passed".to_string()),
-                                    Some(format!("commit:{branch}")),
-                                    None,
-                                )
-                            }
-                        }
-                    }
+                    bail!("`{cmd}` changes files that Git tracks or does not ignore")
                 }
+            });
+            if let Err(e) = checked {
+                let detail = format!("{e:#}");
+                finish(&mut record, "baseline_failed", detail.clone())?;
+                discard();
+                return Ok(format!(
+                    "{} skipped before using {}: validation fails on the unmodified checkout ({detail})",
+                    site.canonical_host, pool_cfg.adapter
+                ));
+            }
+        }
+
+        let lease = lease_next_improvement(
+            &self.api_url,
+            &self.api_key,
+            &LeaseNextImprovementRequest {
+                site_id: Some(site.site_id),
+                agent_id: format!("refreshagent-cli/{}", env!("CARGO_PKG_VERSION")),
+                idempotency_key: id.clone(),
+                lease_seconds: Some(
+                    (self.timeout + VALIDATION_TIMEOUT)
+                        .as_secs()
+                        .clamp(300, 7200) as i64,
+                ),
+                workstream_slug: Some(ws.slug.clone()),
+                agent_pool_slug: Some(pool.into()),
+            },
+        );
+        let lease = match lease {
+            Ok(l) if l.action != "no_op" => l,
+            Ok(l) => {
+                finish(&mut record, "no_change", l.reason.clone())?;
+                discard();
+                return Ok(format!("{}: {}", site.canonical_host, l.reason));
+            }
+            Err(e) => {
+                finish(&mut record, "no_change", format!("No lease: {e:#}"))?;
+                discard();
+                return Err(e);
             }
         };
 
-        let receipt = submit_work_receipt(
-            &api_url,
-            &api_key,
-            &SubmitWorkReceiptRequest {
-                site_id: lease.site_id,
-                external_run_id: run_id.clone(),
-                task_id: lease.task_id,
-                lease_id: lease.lease_id.clone(),
-                contract_version: lease.contract_version,
-                agent_identity: format!("{}:{}", pool_cfg.adapter, pool_slug),
-                attempted_work: lease
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| "Scheduled workstream run".into()),
-                delivery_status: delivery_status.clone(),
-                test_status,
-                commit_or_pr_ref: commit_or_pr_ref.clone(),
-                source_ids: vec![],
-                follow_up: follow_up.clone(),
-            },
-        )?;
+        let outcome = self
+            .run_agent(
+                pool_cfg, executable, site, &lease, &record, &base, &run_dir, validation,
+            )
+            .unwrap_or_else(|e| Outcome::new("failed", "failed", "not_run", format!("{e:#}")));
 
-        println!(
-            "[{pool_slug}] finished {} -> receipt #{} (state={}, verification={}, ref={})",
+        let receipt = serde_json::to_value(SubmitWorkReceiptRequest {
+            site_id: lease.site_id,
+            external_run_id: id.clone(),
+            task_id: lease.task_id,
+            lease_id: lease.lease_id.clone(),
+            contract_version: lease.contract_version,
+            agent_identity: format!("{}:{pool}", pool_cfg.adapter),
+            attempted_work: lease
+                .title
+                .clone()
+                .unwrap_or_else(|| "Scheduled workstream run".into()),
+            delivery_status: outcome.receipt.into(),
+            test_status: Some(outcome.tests.into()),
+            commit_or_pr_ref: outcome.reference.clone(),
+            source_ids: vec![],
+            follow_up: Some(outcome.detail.clone()),
+        })?;
+        // Persist the receipt before sending it so a network failure cannot lose the result.
+        record.unsent_receipt = Some(receipt.clone());
+        finish(&mut record, outcome.local, outcome.detail.clone())?;
+        let sent = submit_work_receipt(&self.api_url, &self.api_key, &receipt);
+        if sent.is_ok() {
+            record.unsent_receipt = None;
+            save_record(&repo, &record)?;
+        }
+        if outcome.local == "no_change" {
+            discard();
+        }
+        Ok(format!(
+            "{} :: {}: {} — {} ({})",
             site.canonical_host,
-            receipt.attempt_id,
-            receipt.state,
-            receipt.independent_verification_status,
-            commit_or_pr_ref.as_deref().unwrap_or("none")
-        );
+            ws.slug,
+            outcome.local,
+            outcome.detail,
+            match sent {
+                Ok(r) => format!("receipt #{}", r.attempt_id),
+                Err(e) => format!("receipt saved, will resend: {e:#}"),
+            }
+        ))
     }
 
-    Ok(())
+    #[allow(clippy::too_many_arguments)]
+    fn run_agent(
+        &self,
+        pool_cfg: &LocalPoolConfig,
+        executable: &Path,
+        site: &MappedSite,
+        lease: &NextImprovementResponse,
+        record: &FleetRecord,
+        base: &str,
+        run_dir: &Path,
+        validation: Option<String>,
+    ) -> Result<Outcome> {
+        let (worktree, branch) = (&record.worktree, &record.branch);
+        // The lease can carry a different surface from the one previewed. Check it again.
+        let allowed = match check_local_surface_policy(
+            Path::new(&site.local_path),
+            lease.surface_hint.as_deref(),
+        ) {
+            SurfaceCheck::Allowed { allowed_paths } => allowed_paths,
+            SurfaceCheck::Blocked { reason } => {
+                return Ok(Outcome::new(
+                    "blocked",
+                    "blocked",
+                    "not_run",
+                    format!("blocked_local_policy: {reason}"),
+                ))
+            }
+        };
+        let evidence =
+            fetch_task_evidence_raw(&self.api_url, &self.api_key, lease.site_id, lease.task_id);
+        let prompt = build_fleet_prompt(site, lease, evidence.as_ref(), &allowed);
+        fs::write(run_dir.join("task.txt"), &prompt)?;
+        println!(
+            "Running {} :: {} with {} in {}",
+            site.canonical_host,
+            record.workstream,
+            pool_cfg.adapter,
+            worktree.display()
+        );
+        let cmd = agent::command_for_adapter(&pool_cfg.adapter, executable, worktree, &prompt)?;
+        agent::execute(cmd, self.timeout, &run_dir.join("events.jsonl"), None)
+            .context("Agent execution failed")?;
+
+        if runner::git(worktree, &["rev-parse", "HEAD"])?.trim() != base.trim() {
+            return Ok(Outcome::new(
+                "blocked",
+                "blocked",
+                "not_run",
+                "Agent modified Git history; no delivery performed.",
+            ));
+        }
+        let before = snapshot(worktree)?;
+        if before.trim() == runner::git(worktree, &["rev-parse", "HEAD^{tree}"])?.trim() {
+            return Ok(Outcome::new(
+                "no_change",
+                "no_op",
+                "skipped",
+                "Agent found no worthwhile change.",
+            ));
+        }
+        if let Some(reason) = scope_violation(worktree, &allowed)? {
+            return Ok(Outcome::new("blocked", "blocked", "not_run", reason));
+        }
+        let tests = if let Some(cmd) = validation {
+            if let Err(e) = validate(&cmd, worktree, &run_dir.join("validation.log")) {
+                return Ok(Outcome::new(
+                    "failed",
+                    "failed",
+                    "failed",
+                    format!("Validation `{cmd}` failed: {e:#}"),
+                ));
+            }
+            if snapshot(worktree)? != before {
+                return Ok(Outcome::new(
+                    "failed",
+                    "failed",
+                    "failed",
+                    "Validation changed files; inspect the worktree before delivery.",
+                ));
+            }
+            "passed"
+        } else {
+            "skipped"
+        };
+        if agent::cancelled() {
+            bail!("Run cancelled before delivery");
+        }
+
+        if self.delivery == "review" {
+            return Ok(Outcome::new(
+                "review",
+                "delivered",
+                tests,
+                format!("Ready for local review in {}", worktree.display()),
+            )
+            .at(format!("worktree:{branch}")));
+        }
+        let message = format!(
+            "seo({}): {}",
+            record.workstream,
+            lease.title.as_deref().unwrap_or("improvement")
+        );
+        runner::git(worktree, &["commit", "-m", &message])?;
+        if self.delivery == "commit" {
+            return Ok(Outcome::new(
+                "committed",
+                "delivered",
+                tests,
+                format!("Committed on local branch {branch}"),
+            )
+            .at(format!("commit:{branch}")));
+        }
+        runner::git(worktree, &["push", "-u", "origin", branch])
+            .context("Committed locally, but the push failed")?;
+        let body = format!(
+            "Automated RefreshAgent run (`{}`).\n\nWorkstream: `{}`\nValidation: {tests}",
+            record.id, record.workstream
+        );
+        let pr = Command::new("gh")
+            .args([
+                "pr", "create", "--head", branch, "--title", &message, "--body", &body,
+            ])
+            .current_dir(worktree)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(match pr {
+            Some(url) => {
+                Outcome::new("pull_request", "delivered", tests, format!("Opened {url}")).at(url)
+            }
+            None => Outcome::new(
+                "pull_request",
+                "delivered",
+                tests,
+                format!(
+                    "Pushed {branch}, but `gh pr create` failed; open the pull request yourself"
+                ),
+            )
+            .at(format!("branch:{branch}")),
+        })
+    }
+}
+
+fn validate(cmd: &str, worktree: &Path, log: &Path) -> Result<()> {
+    let mut c = Command::new("sh");
+    c.args(["-c", cmd]).current_dir(worktree);
+    agent::execute(c, VALIDATION_TIMEOUT, log, None)
+}
+
+fn pool_capacity_blocker(alloc: &PortfolioAllocationResponse, pool: &str) -> Option<String> {
+    let Some(p) = alloc.pools.iter().find(|p| p.slug == pool) else {
+        return Some("pool no longer exists in RefreshAgent".into());
+    };
+    if p.status != "active" {
+        return Some(format!("pool is {} in RefreshAgent", p.status));
+    }
+    if p.runs_used_7d >= i64::from(p.weekly_run_budget) {
+        return Some(format!(
+            "weekly budget used ({}/{})",
+            p.runs_used_7d, p.weekly_run_budget
+        ));
+    }
+    p.daily_run_cap
+        .filter(|cap| p.runs_used_24h >= i64::from(*cap))
+        .map(|cap| format!("daily cap used ({}/{cap})", p.runs_used_24h))
 }
 
 #[cfg(test)]
@@ -1163,6 +1665,24 @@ mutable = false
             check_local_surface_policy(dir.path(), Some("undeclared")),
             SurfaceCheck::Blocked { .. }
         ));
+    }
+
+    #[test]
+    fn permitted_paths_match_globs_and_directories_without_prefix_collisions() {
+        let allow = |p: &str, a: &[&str]| {
+            path_permitted(p, &a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert!(allow("templates/a/b.html", &["templates/**"]));
+        assert!(allow("content/a.md", &["content"]));
+        assert!(allow("content/a.md", &["./content/"]));
+        assert!(allow("src/x/page.astro", &["src/**/*.astro"]));
+        assert!(!allow("src/x/page.ts", &["src/**/*.astro"]));
+        assert!(!allow("content-other/a.md", &["content"]));
+        assert!(!allow("data/a.json", &["templates/**", ""]));
+        assert!(allow("anything.rs", &[]));
+        for path in [".env.local", ".github/workflows/x.yml", "docs/AGENTS.md"] {
+            assert!(!allow(path, &[]) && !allow(path, &["**"]), "{path}");
+        }
     }
 
     #[test]

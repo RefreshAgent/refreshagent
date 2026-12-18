@@ -1,6 +1,14 @@
 #!/bin/sh
 # Install an official RefreshAgent release without Rust or root privileges.
+# Pass --setup to continue into guided setup: curl ... | sh -s -- --setup
 set -eu
+run_setup=0
+for option in "$@"; do
+  case "$option" in
+    --setup) run_setup=1 ;;
+    *) printf 'RefreshAgent: Unknown option: %s\n' "$option" >&2; exit 1 ;;
+  esac
+done
 repository=https://github.com/RefreshAgent/refreshagent
 say() { printf '%s\n' "$*"; }
 fail() { say "RefreshAgent: $*" >&2; exit 1; }
@@ -82,3 +90,12 @@ if ! command -v codex >/dev/null 2>&1 && ! command -v claude >/dev/null 2>&1; th
   say 'Install and authenticate Codex or Claude Code to execute improvements. Local scanning does not require an agent.'
 fi
 say 'Automatic release updates are built in. Use refreshagent update disable to opt out.'
+if [ "$run_setup" = 1 ]; then
+  # A piped installer has used up stdin, so questions are asked on the terminal.
+  if (: < /dev/tty) 2>/dev/null; then
+    rm -rf "$staging"
+    trap - EXIT
+    exec "$install_dir/refreshagent" setup < /dev/tty
+  fi
+  say "No terminal available. Run this when you have one: $install_dir/refreshagent setup"
+fi

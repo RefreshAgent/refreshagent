@@ -20,6 +20,51 @@ enum Commands {
         #[command(subcommand)]
         action: Option<Update>,
     },
+    /// Set up recurring improvements for all your sites in one go: match repositories, use
+    /// the AI subscriptions on this machine, approve a schedule and start the background timer.
+    Setup {
+        /// Parent folder containing your site repositories.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Say which repository belongs to a site, e.g. --map example.com=~/sites/example.
+        #[arg(long)]
+        map: Vec<String>,
+        /// Set the command that checks a site's changes, e.g. --validate example.com='npm test'.
+        #[arg(long)]
+        validate: Vec<String>,
+        /// Comma-separated domains to leave out.
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Comma-separated AIs to use: codex, claude, antigravity (default: all installed).
+        #[arg(long)]
+        agents: Vec<String>,
+        /// Most sites to suggest, starting with the most search clicks.
+        #[arg(long, default_value_t = 3)]
+        max_sites: usize,
+        /// Weekly run limit for each newly created AI pool.
+        #[arg(long, default_value_t = 3)]
+        weekly_budget: i32,
+        /// review (default), commit, or pull_request.
+        #[arg(long, default_value = "review")]
+        delivery: String,
+        #[arg(long, default_value_t = 30)]
+        timeout_minutes: u64,
+        /// Do not ask questions. Recurring runs still need --approve-schedule.
+        #[arg(long)]
+        yes: bool,
+        /// With --yes, approve the printed recurring runs.
+        #[arg(long, requires = "yes")]
+        approve_schedule: bool,
+        /// Show the plan without creating, saving or scheduling anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Override RefreshAgent API base URL.
+        #[arg(long)]
+        api_url: Option<String>,
+        /// Custom manifest path (defaults to ~/.config/refreshagent/portfolio.toml).
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
     /// Multi-site portfolio onboarding wizard & status (works outside a site repository).
     Portfolio {
         #[command(subcommand)]
@@ -165,6 +210,55 @@ enum Portfolio {
         #[arg(long)]
         dry_run: bool,
     },
+    /// One scheduled check, normally started by the background timer.
+    Tick {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Stop starting recurring runs. A run already in progress finishes.
+    Pause {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Continue recurring runs.
+    Resume {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Mark a reviewed, failed or interrupted run as handled so its site can run again.
+    Resolve {
+        id: String,
+        #[arg(long, default_value = "accepted")]
+        status: String,
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Manage the background timer.
+    Service {
+        #[command(subcommand)]
+        action: Service,
+    },
+}
+fn update_then_restart() -> Result<()> {
+    if std::env::var_os("REFRESHAGENT_UPDATED").is_some() {
+        return Ok(());
+    }
+    // Resolve the path first: after an update the running file has been replaced.
+    let executable = std::env::current_exe()?;
+    match refreshagent::update::check(true, false) {
+        Ok(refreshagent::update::Outcome::Updated(v)) => {
+            eprintln!("Updated RefreshAgent to {v}");
+            use std::os::unix::process::CommandExt;
+            let error = std::process::Command::new(&executable)
+                .args(std::env::args_os().skip(1))
+                .env("REFRESHAGENT_UPDATED", "1")
+                .exec();
+            return Err(error.into());
+        }
+        Err(e) => eprintln!("Update deferred: {e}. Continuing with installed version."),
+        _ => {}
+    }
+    Ok(())
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -186,8 +280,59 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Some(Commands::Setup {
+        root,
+        map,
+        validate,
+        exclude,
+        agents,
+        max_sites,
+        weekly_budget,
+        delivery,
+        timeout_minutes,
+        yes,
+        approve_schedule,
+        dry_run,
+        api_url,
+        path,
+    }) = &cli.command
+    {
+        return refreshagent::setup::run(refreshagent::setup::SetupOptions {
+            root: root.clone(),
+            path: path.clone(),
+            api_url: api_url.clone(),
+            map: map.clone(),
+            validate: validate.clone(),
+            exclude: exclude.clone(),
+            agents: agents.clone(),
+            max_sites: *max_sites,
+            weekly_budget: *weekly_budget,
+            delivery: delivery.clone(),
+            timeout_minutes: *timeout_minutes,
+            yes: *yes,
+            approve_schedule: *approve_schedule,
+            dry_run: *dry_run,
+        });
+    }
     if let Some(Commands::Portfolio { action }) = &cli.command {
         match action {
+            Portfolio::Tick { path } => {
+                update_then_restart()?;
+                refreshagent::fleet::run_tick(path.clone())?
+            }
+            Portfolio::Pause { path } => refreshagent::portfolio::set_paused(path.clone(), true)?,
+            Portfolio::Resume { path } => refreshagent::portfolio::set_paused(path.clone(), false)?,
+            Portfolio::Resolve { id, status, path } => {
+                refreshagent::fleet::resolve_run(path.clone(), id, status)?
+            }
+            Portfolio::Service { action } => match action {
+                Service::Install { preview } => service::install_portfolio(
+                    &refreshagent::portfolio::default_portfolio_path()?,
+                    *preview,
+                )?,
+                Service::Status => service::manage_portfolio("status")?,
+                Service::Uninstall => service::manage_portfolio("uninstall")?,
+            },
             Portfolio::Init {
                 root,
                 output,
@@ -235,29 +380,17 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let update_executable = std::env::current_exe()?;
     if matches!(
         cli.command,
         None | Some(Commands::Tick) | Some(Commands::Run { dry_run: false, .. })
-    ) && std::env::var_os("REFRESHAGENT_UPDATED").is_none()
-    {
-        match refreshagent::update::check(true, false) {
-            Ok(refreshagent::update::Outcome::Updated(v)) => {
-                eprintln!("Updated RefreshAgent to {v}");
-                use std::os::unix::process::CommandExt;
-                let error = std::process::Command::new(&update_executable)
-                    .args(std::env::args_os().skip(1))
-                    .env("REFRESHAGENT_UPDATED", "1")
-                    .exec();
-                return Err(error.into());
-            }
-            Err(e) => eprintln!("Update deferred: {e}. Continuing with installed version."),
-            _ => {}
-        }
+    ) {
+        update_then_restart()?;
     }
     let root = config::repo_root(&cli.project)?;
     match cli.command {
-        Some(Commands::Update { .. }) | Some(Commands::Portfolio { .. }) => unreachable!(),
+        Some(Commands::Update { .. } | Commands::Portfolio { .. } | Commands::Setup { .. }) => {
+            unreachable!()
+        }
         None => ui::dashboard(&root)?,
         Some(Commands::Cloud { action }) => match action {
             Cloud::Connect { property, mapping } => {

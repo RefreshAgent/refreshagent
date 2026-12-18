@@ -87,10 +87,60 @@ pub struct PortfolioManifest {
     pub workspace_root: String,
     #[serde(default)]
     pub detected_agents: Vec<String>,
+    /// Present only after the user approved recurring runs on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pools: BTreeMap<String, LocalPoolConfig>,
     #[serde(default)]
     pub sites: Vec<MappedSite>,
+}
+
+/// Local consent for unattended runs. Cloud decides what is due inside these limits, but
+/// cannot add a site, add a pool or change how work is delivered.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScheduleConfig {
+    pub approved_at: String,
+    pub delivery: String,
+    pub timeout_minutes: u64,
+    #[serde(default)]
+    pub paused: bool,
+    pub sites: Vec<i32>,
+    pub pools: Vec<String>,
+}
+
+pub fn validate_delivery(delivery: &str) -> Result<()> {
+    if !["review", "commit", "pull_request"].contains(&delivery) {
+        bail!("--delivery must be one of: review, commit, pull_request");
+    }
+    Ok(())
+}
+
+impl PortfolioManifest {
+    pub fn load(path: Option<PathBuf>) -> Result<(PathBuf, Self)> {
+        let path = match path {
+            Some(p) => p,
+            None => default_portfolio_path()?,
+        };
+        let raw = fs::read_to_string(&path).with_context(|| {
+            format!(
+                "No portfolio manifest at {}. Run `refreshagent setup` first.",
+                path.display()
+            )
+        })?;
+        let manifest = toml::from_str(&raw)
+            .with_context(|| format!("Invalid portfolio manifest at {}", path.display()))?;
+        Ok((path, manifest))
+    }
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -232,23 +282,55 @@ pub(crate) fn load_credentials(
     }
 
     if !dry_run {
-        if let Some(parent) = env_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let body = format!("REFRESHAGENT_API_URL=\"{api_url}\"\nREFRESHAGENT_API_KEY=\"{key}\"\n");
-        fs::write(&env_path, body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600))?;
-        }
+        store_credentials(&api_url, &key)?;
         println!("Saved credentials to {} (chmod 600).", env_path.display());
     }
 
     Ok((api_url, key))
 }
 
-fn fetch_portfolio_overview(api_url: &str, api_key: &str) -> Result<PortfolioOverviewResponse> {
+/// True when a background service, which does not see your shell variables, can sign in.
+pub fn credentials_stored() -> bool {
+    default_env_path()
+        .and_then(|p| Ok(fs::read_to_string(p)?))
+        .is_ok_and(|raw| parse_env_file(&raw).contains_key("REFRESHAGENT_API_KEY"))
+}
+
+/// Save the key with owner-only access, keeping any other settings already in the file.
+pub fn store_credentials(api_url: &str, key: &str) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if [api_url, key].iter().any(|v| v.contains(['"', '\n', '\r'])) {
+        bail!("API URL or key contains unsupported characters.");
+    }
+    let path = default_env_path()?;
+    fs::create_dir_all(path.parent().context("Invalid config path")?)?;
+    let mut body: String = fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| {
+            let name = l.trim().trim_start_matches("export ").trim();
+            !name.starts_with("REFRESHAGENT_API_KEY=") && !name.starts_with("REFRESHAGENT_API_URL=")
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    body.push_str(&format!(
+        "REFRESHAGENT_API_URL=\"{api_url}\"\nREFRESHAGENT_API_KEY=\"{key}\"\n"
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(body.as_bytes())?;
+    Ok(())
+}
+
+pub(crate) fn fetch_portfolio_overview(
+    api_url: &str,
+    api_key: &str,
+) -> Result<PortfolioOverviewResponse> {
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
@@ -324,32 +406,87 @@ fn detect_default_branch(dir: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Runs in a fresh worktree, so dependencies must be installed first.
+fn node_test_cmd(dir: &Path) -> Option<String> {
+    let package: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("package.json")).ok()?).ok()?;
+    package["scripts"]["build"].as_str()?;
+    let cmd = if dir.join("pnpm-lock.yaml").exists() {
+        "pnpm install --frozen-lockfile && pnpm run build"
+    } else if dir.join("yarn.lock").exists() {
+        "yarn install --immutable && yarn build"
+    } else if dir.join("bun.lock").exists() || dir.join("bun.lockb").exists() {
+        "bun install --frozen-lockfile && bun run build"
+    } else if dir.join("package-lock.json").exists() {
+        "npm ci && npm run build"
+    } else {
+        "npm install --no-package-lock && npm run build"
+    };
+    Some(cmd.into())
+}
+
 fn detect_stack(dir: &Path) -> (String, Option<String>) {
-    if dir.join("Cargo.toml").exists() {
-        return ("rust".to_string(), Some("cargo test".to_string()));
+    let has = |names: &[&str]| names.iter().any(|n| dir.join(n).exists());
+    if has(&["Cargo.toml"]) {
+        ("rust".into(), Some("cargo test".into()))
+    } else if has(&["astro.config.mjs", "astro.config.ts", "astro.config.js"]) {
+        ("astro".into(), node_test_cmd(dir))
+    } else if has(&["next.config.mjs", "next.config.ts", "next.config.js"]) {
+        ("nextjs".into(), node_test_cmd(dir))
+    } else if has(&["package.json"]) {
+        ("node".into(), node_test_cmd(dir))
+    } else if has(&["pyproject.toml", "requirements.txt"]) {
+        ("python".into(), Some("pytest".into()))
+    } else if has(&["index.html", "public/index.html"]) {
+        ("static".into(), None)
+    } else {
+        ("unknown".into(), None)
     }
-    if dir.join("astro.config.mjs").exists()
-        || dir.join("astro.config.ts").exists()
-        || dir.join("astro.config.js").exists()
-    {
-        return ("astro".to_string(), Some("npm run build".to_string()));
+}
+
+/// Read the facts about one repository that matching and validation need.
+pub fn inspect_repo(path: &Path) -> Result<LocalRepoCandidate> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .with_context(|| format!("Unusable repository path: {}", path.display()))?;
+    let cname_host = read_prefix(&path.join("CNAME"))
+        .or_else(|| read_prefix(&path.join("public/CNAME")))
+        .and_then(|s| s.lines().next().map(str::trim).map(str::to_ascii_lowercase))
+        .map(|h| h.strip_prefix("www.").unwrap_or(&h).to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut hints = String::new();
+    for rel in [
+        "SITE_GROWTH_PROFILE.yaml",
+        "AGENTS.md",
+        "README.md",
+        "package.json",
+        "astro.config.mjs",
+        "astro.config.ts",
+        "next.config.mjs",
+        "next.config.ts",
+        "wrangler.toml",
+        "wrangler.jsonc",
+        "Cargo.toml",
+    ] {
+        if let Some(txt) = read_prefix(&path.join(rel)) {
+            hints.push('\n');
+            hints.push_str(&txt.to_ascii_lowercase());
+        }
     }
-    if dir.join("next.config.mjs").exists()
-        || dir.join("next.config.ts").exists()
-        || dir.join("next.config.js").exists()
-    {
-        return ("nextjs".to_string(), Some("npm run build".to_string()));
-    }
-    if dir.join("package.json").exists() {
-        return ("node".to_string(), Some("npm run build".to_string()));
-    }
-    if dir.join("pyproject.toml").exists() || dir.join("requirements.txt").exists() {
-        return ("python".to_string(), Some("pytest".to_string()));
-    }
-    if dir.join("index.html").exists() || dir.join("public/index.html").exists() {
-        return ("static".to_string(), None);
-    }
-    ("unknown".to_string(), None)
+
+    let (detected_stack, suggested_test_cmd) = detect_stack(path);
+    Ok(LocalRepoCandidate {
+        dir_name: name.to_string(),
+        path: path.to_path_buf(),
+        git_remote_repo: parse_git_remote_repo(path),
+        default_branch: detect_default_branch(path),
+        detected_stack,
+        suggested_test_cmd,
+        hint_text_lower: hints,
+        cname_host,
+    })
 }
 
 pub fn scan_workspace(root: &Path) -> Result<Vec<LocalRepoCandidate>> {
@@ -376,43 +513,7 @@ pub fn scan_workspace(root: &Path) -> Result<Vec<LocalRepoCandidate>> {
             continue;
         }
 
-        let cname_host = read_prefix(&path.join("CNAME"))
-            .or_else(|| read_prefix(&path.join("public/CNAME")))
-            .and_then(|s| s.lines().next().map(str::trim).map(str::to_ascii_lowercase))
-            .map(|h| h.strip_prefix("www.").unwrap_or(&h).to_string())
-            .filter(|s| !s.is_empty());
-
-        let mut hints = String::new();
-        for rel in [
-            "SITE_GROWTH_PROFILE.yaml",
-            "AGENTS.md",
-            "README.md",
-            "package.json",
-            "astro.config.mjs",
-            "astro.config.ts",
-            "next.config.mjs",
-            "next.config.ts",
-            "wrangler.toml",
-            "wrangler.jsonc",
-            "Cargo.toml",
-        ] {
-            if let Some(txt) = read_prefix(&path.join(rel)) {
-                hints.push('\n');
-                hints.push_str(&txt.to_ascii_lowercase());
-            }
-        }
-
-        let (detected_stack, suggested_test_cmd) = detect_stack(&path);
-        candidates.push(LocalRepoCandidate {
-            dir_name: name.to_string(),
-            path: path.clone(),
-            git_remote_repo: parse_git_remote_repo(&path),
-            default_branch: detect_default_branch(&path),
-            detected_stack,
-            suggested_test_cmd,
-            hint_text_lower: hints,
-            cname_host,
-        });
+        candidates.push(inspect_repo(&path)?);
     }
 
     candidates.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
@@ -464,6 +565,33 @@ pub fn match_site_to_repo<'a>(
     }
 
     best.map(|(_, cand, reason)| (cand, reason))
+}
+
+pub fn map_site(site: &CloudSite, repo: &LocalRepoCandidate, reason: &str) -> MappedSite {
+    MappedSite {
+        site_id: site.site_id,
+        canonical_host: site.canonical_host.clone(),
+        gsc_site_url: site.gsc_site_url.clone(),
+        local_path: repo.path.display().to_string(),
+        default_branch: repo.default_branch.clone(),
+        detected_stack: repo.detected_stack.clone(),
+        suggested_test_cmd: repo.suggested_test_cmd.clone(),
+        match_reason: reason.to_string(),
+    }
+}
+
+/// Keep a mapping saved earlier, which the user may have corrected, over a new guess.
+/// Only the old Node default is replaced: it could never pass in a fresh worktree.
+pub fn keep_saved_mapping(saved: &MappedSite, detected: Option<&MappedSite>) -> MappedSite {
+    let mut kept = saved.clone();
+    if kept.suggested_test_cmd.as_deref() == Some("npm run build") {
+        kept.suggested_test_cmd = node_test_cmd(Path::new(&kept.local_path));
+    } else if kept.suggested_test_cmd.is_none() {
+        kept.suggested_test_cmd = detected
+            .filter(|d| d.local_path == kept.local_path)
+            .and_then(|d| d.suggested_test_cmd.clone());
+    }
+    kept
 }
 
 pub fn detect_local_agents() -> Vec<String> {
@@ -522,6 +650,11 @@ pub fn run_init(opts: InitOptions) -> Result<()> {
         .filter(|s| !s.is_empty())
         .collect();
 
+    let saved = PortfolioManifest::load(Some(output_path.clone()))
+        .ok()
+        .map(|(_, m)| m);
+    let saved_sites = saved.as_ref().map(|m| m.sites.clone()).unwrap_or_default();
+
     struct MatchRow {
         site: CloudSite,
         mapped: MappedSite,
@@ -535,16 +668,11 @@ pub fn run_init(opts: InitOptions) -> Result<()> {
         let host_lower = site.canonical_host.to_ascii_lowercase();
         let excluded = exclude_set.contains(&host_lower);
         if let Some((cand, reason)) = match_site_to_repo(&site, &candidates) {
+            let detected = map_site(&site, cand, reason);
             matched_rows.push(MatchRow {
-                mapped: MappedSite {
-                    site_id: site.site_id,
-                    canonical_host: site.canonical_host.clone(),
-                    gsc_site_url: site.gsc_site_url.clone(),
-                    local_path: cand.path.display().to_string(),
-                    default_branch: cand.default_branch.clone(),
-                    detected_stack: cand.detected_stack.clone(),
-                    suggested_test_cmd: cand.suggested_test_cmd.clone(),
-                    match_reason: reason.to_string(),
+                mapped: match saved_sites.iter().find(|s| s.site_id == site.site_id) {
+                    Some(saved) => keep_saved_mapping(saved, Some(&detected)),
+                    None => detected,
                 },
                 site,
                 selected: !excluded,
@@ -615,19 +743,14 @@ pub fn run_init(opts: InitOptions) -> Result<()> {
         .map(|r| r.mapped.clone())
         .collect();
 
-    let existing_pools = fs::read_to_string(&output_path)
-        .ok()
-        .and_then(|raw| toml::from_str::<PortfolioManifest>(&raw).ok())
-        .map(|m| m.pools)
-        .unwrap_or_default();
-
     let manifest = PortfolioManifest {
         version: 1,
         generated_at: Utc::now().to_rfc3339(),
         api_url: api_url.clone(),
         workspace_root: workspace_root.display().to_string(),
         detected_agents: detected_agents.clone(),
-        pools: existing_pools,
+        schedule: saved.as_ref().and_then(|m| m.schedule.clone()),
+        pools: saved.map(|m| m.pools).unwrap_or_default(),
         sites: selected_sites,
     };
 
@@ -648,13 +771,7 @@ pub fn run_init(opts: InitOptions) -> Result<()> {
             output_path.display()
         );
     } else {
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let rendered = toml::to_string_pretty(&manifest)?;
-        let tmp = output_path.with_extension("toml.tmp");
-        fs::write(&tmp, rendered)?;
-        fs::rename(&tmp, &output_path)?;
+        manifest.save(&output_path)?;
         println!(
             "Wrote {} mapped site(s) to {} (0 git repos modified).",
             manifest.sites.len(),
@@ -664,25 +781,34 @@ pub fn run_init(opts: InitOptions) -> Result<()> {
 
     println!();
     println!("Next steps:");
-    println!("  1. Review & approve site contracts + AI pools: {api_url}/app/today");
-    println!("  2. Connect MCP once in Codex / Claude Code / ChatGPT: {api_url}/mcp");
-    println!("  3. Check status anytime: refreshagent portfolio status");
+    println!("  1. Set up recurring runs: refreshagent setup");
+    println!("  2. Review & approve site contracts + AI pools: {api_url}/app/today");
+    println!("  3. Connect MCP once in Codex / Claude Code / ChatGPT: {api_url}/mcp");
 
     Ok(())
 }
 
+pub fn set_paused(path: Option<PathBuf>, paused: bool) -> Result<()> {
+    let (path, mut manifest) = PortfolioManifest::load(path)?;
+    let schedule = manifest
+        .schedule
+        .as_mut()
+        .context("Recurring runs are not set up. Run `refreshagent setup` first.")?;
+    schedule.paused = paused;
+    manifest.save(&path)?;
+    println!(
+        "{}",
+        if paused {
+            "Paused. A run that has already started will finish."
+        } else {
+            "Resumed. Due work starts at the next check."
+        }
+    );
+    Ok(())
+}
+
 pub fn run_status(path_override: Option<PathBuf>) -> Result<()> {
-    let path = match path_override {
-        Some(p) => p,
-        None => default_portfolio_path()?,
-    };
-    let raw = fs::read_to_string(&path).with_context(|| {
-        format!(
-            "No portfolio manifest at {}. Run `refreshagent portfolio init --root <dir>` first.",
-            path.display()
-        )
-    })?;
-    let manifest: PortfolioManifest = toml::from_str(&raw)?;
+    let (path, manifest) = PortfolioManifest::load(path_override)?;
     println!("RefreshAgent Portfolio Manifest: {}", path.display());
     println!("API: {}", manifest.api_url);
     println!("Workspace: {}", manifest.workspace_root);
@@ -706,7 +832,65 @@ pub fn run_status(path_override: Option<PathBuf>) -> Result<()> {
             if exists { "ok" } else { "MISSING" }
         );
     }
+    print_readiness(&path, &manifest);
     Ok(())
+}
+
+pub fn print_readiness(path: &Path, manifest: &PortfolioManifest) {
+    println!();
+    let Some(schedule) = &manifest.schedule else {
+        println!("Recurring runs: not set up. Run `refreshagent setup`.");
+        return;
+    };
+    println!(
+        "Recurring runs: {} | delivery: {} | background timer: {}",
+        if schedule.paused {
+            "paused"
+        } else {
+            "approved"
+        },
+        schedule.delivery,
+        if crate::service::portfolio_active() {
+            "active"
+        } else {
+            "NOT RUNNING (use `refreshagent portfolio service install`)"
+        }
+    );
+    for slug in &schedule.pools {
+        let state = match manifest.pools.get(slug) {
+            None => "NOT MAPPED".to_string(),
+            Some(cfg) => match crate::fleet::resolve_local_executable(cfg) {
+                Ok(p) => p.display().to_string(),
+                Err(e) => format!("NOT READY: {e}"),
+            },
+        };
+        println!("  pool {slug}: {state}");
+    }
+    for id in &schedule.sites {
+        let Some(site) = manifest.sites.iter().find(|s| s.site_id == *id) else {
+            println!("  site {id}: NOT MAPPED");
+            continue;
+        };
+        let state = match crate::fleet::local_blocker(site, None, true) {
+            Ok(None) => "ready".to_string(),
+            Ok(Some(reason)) => format!("waiting: {reason}"),
+            Err(e) => format!("waiting: {e:#}"),
+        };
+        println!("  {}: {state}", site.canonical_host);
+    }
+    if let Some(tick) = fs::read(crate::fleet::tick_state_path(path))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<crate::fleet::TickState>(&raw).ok())
+    {
+        println!(
+            "Last check: {} ({})",
+            tick.checked_at,
+            if tick.ok { "ok" } else { "ERRORS" }
+        );
+        for line in tick.results {
+            println!("  {line}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -819,7 +1003,22 @@ mod tests {
             api_url: "https://refreshagent.com".into(),
             workspace_root: "/home/dunc/Active_Code".into(),
             detected_agents: vec!["codex".into(), "claude".into()],
-            pools: BTreeMap::new(),
+            schedule: Some(ScheduleConfig {
+                approved_at: "2026-12-18T20:00:00Z".into(),
+                delivery: "review".into(),
+                timeout_minutes: 30,
+                paused: false,
+                sites: vec![732],
+                pools: vec!["codex".into()],
+            }),
+            pools: BTreeMap::from([(
+                "codex".to_string(),
+                LocalPoolConfig {
+                    adapter: "codex".into(),
+                    executable: None,
+                    max_concurrent: 1,
+                },
+            )]),
             sites: vec![MappedSite {
                 site_id: 732,
                 canonical_host: "winchesteruk.com".into(),
@@ -834,5 +1033,46 @@ mod tests {
         let raw = toml::to_string_pretty(&m).unwrap();
         let parsed: PortfolioManifest = toml::from_str(&raw).unwrap();
         assert_eq!(m, parsed);
+    }
+
+    #[test]
+    fn manifest_written_before_schedules_existed_still_loads() {
+        let old = "version = 1\ngenerated_at = \"x\"\napi_url = \"https://refreshagent.com\"\nworkspace_root = \"/w\"\n";
+        let parsed: PortfolioManifest = toml::from_str(old).unwrap();
+        assert!(parsed.schedule.is_none() && parsed.pools.is_empty());
+    }
+
+    #[test]
+    fn node_validation_installs_dependencies_and_replaces_the_old_default() {
+        let tmp = tempdir().unwrap();
+        fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"build":"astro build"}}"#,
+        )
+        .unwrap();
+        fs::write(tmp.path().join("package-lock.json"), "{}").unwrap();
+        let expected = Some("npm ci && npm run build".to_string());
+        assert_eq!(detect_stack(tmp.path()).1, expected);
+
+        let mut saved = MappedSite {
+            site_id: 1,
+            canonical_host: "example.com".into(),
+            gsc_site_url: None,
+            local_path: tmp.path().display().to_string(),
+            default_branch: Some("main".into()),
+            detected_stack: "node".into(),
+            suggested_test_cmd: Some("npm run build".into()),
+            match_reason: "x".into(),
+        };
+        assert_eq!(
+            keep_saved_mapping(&saved, None).suggested_test_cmd,
+            expected
+        );
+        saved.suggested_test_cmd = Some("make check".into());
+        assert_eq!(keep_saved_mapping(&saved, None), saved);
+
+        // Without a build script there is nothing we can honestly call validation.
+        fs::write(tmp.path().join("package.json"), "{}").unwrap();
+        assert_eq!(detect_stack(tmp.path()).1, None);
     }
 }

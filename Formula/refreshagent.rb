@@ -2,27 +2,27 @@
 class Refreshagent < Formula
   desc "Autonomous SEO worker using your local coding agent"
   homepage "https://github.com/RefreshAgent/refreshagent"
-  version "0.1.4"
+  version "0.1.5"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/RefreshAgent/refreshagent/releases/download/v0.1.4/refreshagent-aarch64-apple-darwin"
-      sha256 "748f12c1c6a303b5936c6f26a6d185d6165ee9f39368d55f2b1af5d8cddb1185"
+      url "https://github.com/RefreshAgent/refreshagent/releases/download/v0.1.5/refreshagent-aarch64-apple-darwin"
+      sha256 "f8bc6c0468af3d94788954ebfee497cdd405285ef8384de5e74a15a892561940"
     end
     on_intel do
-      url "https://github.com/RefreshAgent/refreshagent/releases/download/v0.1.4/refreshagent-x86_64-apple-darwin"
-      sha256 "507ed929e1c19d87f11fce6dd9a2421c462fa6237e60814e57b70348dc5df195"
+      url "https://github.com/RefreshAgent/refreshagent/releases/download/v0.1.5/refreshagent-x86_64-apple-darwin"
+      sha256 "c766cc4cb8511c48512b350946f95c6a98c9c461d8a031aa809e30b4817146a5"
     end
   end
   on_linux do
     on_arm do
-      url "https://github.com/RefreshAgent/refreshagent/releases/download/v0.1.4/refreshagent-aarch64-unknown-linux-gnu"
-      sha256 "21d289dc4b1fe98bb380a22b08aa0165a9c85340bdd5fdeeedabfcfe32fd3b33"
+      url "https://github.com/RefreshAgent/refreshagent/releases/download/v0.1.5/refreshagent-aarch64-unknown-linux-gnu"
+      sha256 "850e40053a1a630be37978908cda927396203897ce80e6b678d84298996a4765"
     end
     on_intel do
-      url "https://github.com/RefreshAgent/refreshagent/releases/download/v0.1.4/refreshagent-x86_64-unknown-linux-gnu"
-      sha256 "66d52eb12272bc7cbfe7e55ce07c90a31fe2fa71e6a6f6de50086ead014595f9"
+      url "https://github.com/RefreshAgent/refreshagent/releases/download/v0.1.5/refreshagent-x86_64-unknown-linux-gnu"
+      sha256 "badae7ea9bae23060d68161190775614ab1084f334cbd2963fe80f546da11e12"
     end
   end
 

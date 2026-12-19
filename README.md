@@ -118,6 +118,8 @@ refreshagent automations track nightly-data --every-hours 24 --title "Nightly da
 refreshagent automations run nightly-data -- ./refresh.sh
 ```
 
+If your API key is only set in the shell, add `--save-key` so background jobs can use it.
+
 `run` keeps the command's output and exit code, and a reporting problem never fails the job. For
 an uneven schedule, use the longest normal wait: a weekday job is 72 hours.
 

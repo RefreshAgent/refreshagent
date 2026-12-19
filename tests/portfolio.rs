@@ -510,6 +510,7 @@ fn approved_setup_joins_every_step_and_is_safe_to_repeat() {
 }
 
 /// A systemd with one failed daily job, one job still running and one that is not the user's.
+#[cfg(target_os = "linux")]
 fn fake_systemd(world: &World) {
     let home = world.dir.path().display().to_string();
     script(
@@ -533,10 +534,9 @@ esac"#
 fn tracked_systemd_jobs_report_without_being_changed() {
     let world = World::new(&[]);
     fake_systemd(&world);
-    let mut config = format!("REFRESHAGENT_API_URL={}\n", world.url);
-    config.push_str("REFRESHAGENT_API_KEY=ra_test\n");
-    fs::create_dir_all(world.dir.path().join("config/refreshagent")).unwrap();
-    fs::write(world.dir.path().join("config/refreshagent/env"), config).unwrap();
+    let env = world.dir.path().join("config/refreshagent/env");
+    fs::create_dir_all(env.parent().unwrap()).unwrap();
+    fs::write(&env, format!("REFRESHAGENT_API_URL={}\n", world.url)).unwrap();
 
     let list = text(&world.run(&["automations"]));
     assert!(
@@ -551,7 +551,13 @@ fn tracked_systemd_jobs_report_without_being_changed() {
     assert!(!world.run(&["automations", "track"]).status.success());
     assert!(world.requests.lock().unwrap().is_empty());
 
-    let out = world.run(&["automations", "track", "--all"]);
+    // The key is only in this shell, where a timer cannot see it.
+    let out = text(&world.run(&["automations", "track", "--all"]));
+    assert!(out.contains("--save-key"), "{out}");
+    assert!(world.requests.lock().unwrap().is_empty());
+
+    let out = world.run(&["automations", "track", "--all", "--save-key"]);
+    assert!(fs::read_to_string(&env).unwrap().contains("ra_test"));
     assert!(out.status.success(), "{}", text(&out));
     let tracked = world.sent("track");
     assert_eq!(tracked.len(), 2);
@@ -622,7 +628,9 @@ fn wrapped_commands_keep_their_exit_code_and_report() {
 
 #[test]
 fn schedules_allow_for_weekends() {
-    use refreshagent::automations::{cron_lines, longest_gap, parse_span, parse_times, slug};
+    use refreshagent::automations::{
+        cron_lines, longest_gap, parse_span, parse_times, slug, unit_slug,
+    };
     let out = "Normalized form: Mon..Fri *-*-* 06:30:00\n    Next elapse: Fri 2026-12-18 06:30:00 UTC\n       From now: 14h left\n   Iteration #2: Mon 2026-12-21 06:30:00 UTC\n   Iteration #3: Tue 2026-12-22 06:30:00 UTC\n";
     let times = parse_times(out);
     assert_eq!(times.len(), 3);
@@ -630,6 +638,10 @@ fn schedules_allow_for_weekends() {
     // Two schedules on one timer, compared only where both are known.
     assert_eq!(longest_gap(&[vec![0, 100, 200], vec![50, 150]]), Some(50));
     assert_eq!(parse_span("1h 30min"), 5400);
+    assert_eq!(unit_slug("data-refresh"), "data-refresh");
+    assert_ne!(unit_slug("data.refresh"), unit_slug("data@refresh"));
+    assert_ne!(unit_slug(&"x".repeat(80)), unit_slug(&"x".repeat(81)));
+    assert!(unit_slug(&"x".repeat(80)).len() <= 64);
     assert_eq!(slug("Robot Outlook@grok"), "robot-outlook-grok");
     let cron =
         cron_lines("CRON_TZ=UTC\n# note\n0 1 * * 2 KEY=secret ./run.sh # weekly-seo\n@daily ./x\n");

@@ -150,6 +150,9 @@ enum Automations {
         /// Name to show for a job added with --every-hours.
         #[arg(long, requires = "every_hours")]
         title: Option<String>,
+        /// Save REFRESHAGENT_API_KEY from this shell so background jobs can report.
+        #[arg(long)]
+        save_key: bool,
     },
     /// Send the latest results now. The timer does this every 15 minutes.
     Report,
@@ -365,12 +368,14 @@ fn main() -> Result<()> {
                 exclude,
                 every_hours,
                 title,
+                save_key,
             }) => automations::track(automations::TrackOptions {
                 names: names.clone(),
                 all: *all,
                 exclude: exclude.clone(),
                 every_hours: *every_hours,
                 title: title.clone(),
+                save_key: *save_key,
             })?,
             Some(Automations::Report) => automations::report()?,
             Some(Automations::Run { name, command }) => {

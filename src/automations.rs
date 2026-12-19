@@ -15,6 +15,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
@@ -148,6 +149,18 @@ pub fn parse_span(text: &str) -> i64 {
         .sum()
 }
 
+/// A name for a systemd unit. Characters that had to be replaced, such as in `data.refresh`
+/// and `data-refresh`, get a short code so two units never share a name.
+pub fn unit_slug(unit: &str) -> String {
+    let plain = slug(unit);
+    if plain == unit {
+        return plain;
+    }
+    let code = format!("{:x}", Sha256::digest(unit.as_bytes()));
+    let short: String = plain.chars().take(57).collect();
+    format!("{}-{}", short.trim_end_matches('-'), &code[..6])
+}
+
 fn output(program: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(program)
         .args(args)
@@ -275,7 +288,7 @@ pub fn local_jobs() -> Result<Vec<Job>> {
         let (result, status) = (one("Result"), one("ExecMainStatus"));
         let ok = result == "success";
         jobs.push(Job {
-            slug: slug(service.trim_end_matches(".service")),
+            slug: unit_slug(service.trim_end_matches(".service")),
             name: match one("Description") {
                 "" => service.into(),
                 text => text.into(),
@@ -413,6 +426,8 @@ pub struct TrackOptions {
     pub exclude: Vec<String>,
     pub every_hours: Option<f64>,
     pub title: Option<String>,
+    /// Save the API key from this shell, so the timer can use it.
+    pub save_key: bool,
 }
 
 pub fn track(opts: TrackOptions) -> Result<()> {
@@ -475,6 +490,19 @@ pub fn track(opts: TrackOptions) -> Result<()> {
     if needs_timer {
         // Check first, so a failure here leaves nothing half set up.
         service::portfolio_preflight()?;
+    }
+    // Background jobs do not see this shell's variables.
+    let (api_url, key) = credentials()?;
+    if !portfolio::credentials_stored(&key) {
+        let file = portfolio::default_env_path()?;
+        if !opts.save_key {
+            bail!(
+                "Your API key is only set in this shell, so background jobs could not report. Add --save-key to save it to {} (readable only by you). Nothing was changed.",
+                file.display()
+            );
+        }
+        portfolio::store_credentials(&api_url, &key)?;
+        println!("Saved your API key to {}.", file.display());
     }
     let mut tracked = load_tracked()?;
     for (job, place) in &chosen {
@@ -632,5 +660,6 @@ pub fn offer(ask: bool) -> Result<()> {
         exclude: vec![],
         every_hours: None,
         title: None,
+        save_key: false,
     })
 }

@@ -96,6 +96,31 @@ workflows or agent instructions. A failed run
 is repaired automatically at the next check that has budget. A site waits while a run needs review, after three failed
 runs in a row, or while its checkout has uncommitted changes.
 
+## Know when a scheduled job breaks
+
+You may already have other jobs on this computer: data refreshes, reports, agents. RefreshAgent
+can show how often each should run, whether it failed and whether it stopped running.
+
+```sh
+refreshagent automations                        # list jobs and last results, send nothing
+refreshagent automations track --all            # or name the ones you want
+refreshagent automations stop                   # remove the reporting timer
+```
+
+On Linux this reads your own systemd timers, and a small timer sends results every 15 minutes.
+It sends job names, schedules and results. It never sends logs or commands, and never changes
+those jobs.
+
+Cron and launchd do not record results, so wrap those commands:
+
+```sh
+refreshagent automations track nightly-data --every-hours 24 --title "Nightly data refresh"
+refreshagent automations run nightly-data -- ./refresh.sh
+```
+
+`run` keeps the command's output and exit code, and a reporting problem never fails the job. For
+an uneven schedule, use the longest normal wait: a weekday job is 72 hours.
+
 ## Headless use
 
 ```sh

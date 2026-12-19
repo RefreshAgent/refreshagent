@@ -31,11 +31,14 @@ fn installed_binary() -> Arc<TempDir> {
         return dir;
     }
     let dir = Arc::new(TempDir::new().unwrap());
-    fs::copy(
-        env!("CARGO_BIN_EXE_refreshagent"),
-        dir.path().join("refreshagent"),
-    )
-    .unwrap();
+    // Copied by another process: a file this one has open for writing cannot be started
+    // while a parallel test is launching a program.
+    let copied = Command::new("cp")
+        .arg(env!("CARGO_BIN_EXE_refreshagent"))
+        .arg(dir.path().join("refreshagent"))
+        .status()
+        .unwrap();
+    assert!(copied.success());
     *shared = Arc::downgrade(&dir);
     dir
 }
@@ -124,6 +127,8 @@ impl World {
                     }
                     "work-receipts" => json!({"attempt_id": 7, "state": "delivered",
                         "replayed": false, "independent_verification_status": "unverified"}),
+                    "automations" => json!({"automations": [
+                        {"slug": "data", "source": "reported"}, {"slug": "nightly", "source": "reported"}]}),
                     _ => json!({}),
                 };
                 log.lock().unwrap().push((name, body));
@@ -502,4 +507,132 @@ fn approved_setup_joins_every_step_and_is_safe_to_repeat() {
     assert!(w.run(&args).status.success());
     assert_eq!(w.sent("agent-pools").len(), 2);
     assert_eq!(w.sent("workstreams").len(), 2);
+}
+
+/// A systemd with one failed daily job, one job still running and one that is not the user's.
+fn fake_systemd(world: &World) {
+    let home = world.dir.path().display().to_string();
+    script(
+        &world.dir.path().join("bin/systemctl"),
+        &format!(
+            r#"echo "$@" >> "$HOME/systemctl.log"
+case "$*" in
+*list-timers*) echo '[{{"unit":"data.timer","activates":"data.service"}},{{"unit":"busy.timer","activates":"busy.service"}},{{"unit":"os.timer","activates":"os.service"}}]';;
+*"show data.service"*) printf 'Description=Data refresh\nFragmentPath={home}/x\nResult=exit-code\nExecMainStatus=203\nExecMainExitTimestamp=@1797600000\nActiveState=failed\n';;
+*"show busy.service"*) printf 'Description=Busy\nFragmentPath={home}/x\nResult=success\nExecMainStatus=0\nExecMainExitTimestamp=@1797600000\nActiveState=activating\n';;
+*"show os.service"*) printf 'FragmentPath=/usr/lib/x\nResult=success\n';;
+*"show data.timer"*) echo 'TimersMonotonic={{ OnUnitActiveUSec=1d ; next_elapse=0 }}';;
+*"show busy.timer"*) echo 'TimersMonotonic={{ OnUnitInactiveUSec=1min 30s ; next_elapse=0 }}';;
+esac"#
+        ),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tracked_systemd_jobs_report_without_being_changed() {
+    let world = World::new(&[]);
+    fake_systemd(&world);
+    let mut config = format!("REFRESHAGENT_API_URL={}\n", world.url);
+    config.push_str("REFRESHAGENT_API_KEY=ra_test\n");
+    fs::create_dir_all(world.dir.path().join("config/refreshagent")).unwrap();
+    fs::write(world.dir.path().join("config/refreshagent/env"), config).unwrap();
+
+    let list = text(&world.run(&["automations"]));
+    assert!(
+        list.contains("data") && list.contains("FAILED") && !list.contains("os"),
+        "{list}"
+    );
+    assert!(world.requests.lock().unwrap().is_empty());
+    assert!(!world
+        .run(&["automations", "track", "nope"])
+        .status
+        .success());
+    assert!(!world.run(&["automations", "track"]).status.success());
+    assert!(world.requests.lock().unwrap().is_empty());
+
+    let out = world.run(&["automations", "track", "--all"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let tracked = world.sent("track");
+    assert_eq!(tracked.len(), 2);
+    assert_eq!(
+        (&tracked[1]["slug"], &tracked[1]["every_hours"]),
+        (&json!("data"), &json!(24.0))
+    );
+    assert_eq!(tracked[0]["every_hours"], json!(0.5));
+    // The running job has no result yet.
+    let runs = &world.sent("report")[0]["runs"];
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&runs[0]["slug"], &runs[0]["outcome"]),
+        (&json!("data"), &json!("failed"))
+    );
+    assert_eq!(runs[0]["finished_at"], json!("2026-12-18T13:20:00Z"));
+
+    let log = fs::read_to_string(world.dir.path().join("systemctl.log")).unwrap();
+    let changes: Vec<&str> = log
+        .lines()
+        .filter(|l| !l.contains("show") && !l.contains("list-timers"))
+        .collect();
+    assert!(
+        changes
+            .iter()
+            .all(|l| l.contains("refreshagent-automations")
+                || l.contains("daemon-reload")
+                || l.contains("show-environment")),
+        "{changes:?}"
+    );
+}
+
+#[test]
+fn wrapped_commands_keep_their_exit_code_and_report() {
+    let world = World::new(&[]);
+    fs::create_dir_all(world.dir.path().join("config/refreshagent")).unwrap();
+    let env = world.dir.path().join("config/refreshagent/env");
+    fs::write(&env, format!("REFRESHAGENT_API_URL={}\n", world.url)).unwrap();
+    let out = world.run(&[
+        "automations",
+        "run",
+        "nightly",
+        "--",
+        "sh",
+        "-c",
+        "echo hello; exit 3",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
+    assert!(world
+        .run(&["automations", "run", "nightly", "--", "true"])
+        .status
+        .success());
+    let sent = world.sent("report");
+    assert_eq!(
+        sent[0]["runs"][0]["message"],
+        json!("Stopped with exit code 3.")
+    );
+    assert_eq!(sent[1]["runs"][0]["outcome"], json!("success"));
+    assert_eq!(
+        world
+            .run(&["automations", "run", "nightly", "--", "no-such-program"])
+            .status
+            .code(),
+        Some(127)
+    );
+}
+
+#[test]
+fn schedules_allow_for_weekends() {
+    use refreshagent::automations::{cron_lines, longest_gap, parse_span, parse_times, slug};
+    let out = "Normalized form: Mon..Fri *-*-* 06:30:00\n    Next elapse: Fri 2026-12-18 06:30:00 UTC\n       From now: 14h left\n   Iteration #2: Mon 2026-12-21 06:30:00 UTC\n   Iteration #3: Tue 2026-12-22 06:30:00 UTC\n";
+    let times = parse_times(out);
+    assert_eq!(times.len(), 3);
+    assert_eq!(longest_gap(&[times]), Some(72 * 3600));
+    // Two schedules on one timer, compared only where both are known.
+    assert_eq!(longest_gap(&[vec![0, 100, 200], vec![50, 150]]), Some(50));
+    assert_eq!(parse_span("1h 30min"), 5400);
+    assert_eq!(slug("Robot Outlook@grok"), "robot-outlook-grok");
+    let cron =
+        cron_lines("CRON_TZ=UTC\n# note\n0 1 * * 2 KEY=secret ./run.sh # weekly-seo\n@daily ./x\n");
+    assert_eq!(cron.len(), 2);
+    assert!(cron[0].contains("weekly-seo") && !cron[0].contains("secret"));
 }

@@ -70,6 +70,11 @@ enum Commands {
         #[command(subcommand)]
         action: Portfolio,
     },
+    /// See whether scheduled jobs on this computer are working, and report them to RefreshAgent.
+    Automations {
+        #[command(subcommand)]
+        action: Option<Automations>,
+    },
     /// Optional managed Search Console data, using your account API key.
     Cloud {
         #[command(subcommand)]
@@ -124,6 +129,38 @@ enum Service {
     },
     Status,
     Uninstall,
+}
+#[derive(Subcommand)]
+enum Automations {
+    /// Show the scheduled jobs on this computer. Sends nothing.
+    List,
+    /// Start reporting jobs, and install the timer that sends their results.
+    Track {
+        /// Job names shown by `refreshagent automations`.
+        names: Vec<String>,
+        /// Every systemd job.
+        #[arg(long)]
+        all: bool,
+        /// Comma-separated names to leave out of --all.
+        #[arg(long, requires = "all")]
+        exclude: Vec<String>,
+        /// For cron, launchd or a script: the longest normal wait between runs, in hours.
+        #[arg(long)]
+        every_hours: Option<f64>,
+        /// Name to show for a job added with --every-hours.
+        #[arg(long, requires = "every_hours")]
+        title: Option<String>,
+    },
+    /// Send the latest results now. The timer does this every 15 minutes.
+    Report,
+    /// Run a command and report whether it worked, e.g. run nightly-data -- ./refresh.sh
+    Run {
+        name: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Remove the reporting timer.
+    Stop,
 }
 #[derive(Subcommand)]
 enum Cloud {
@@ -297,7 +334,7 @@ fn main() -> Result<()> {
         path,
     }) = &cli.command
     {
-        return refreshagent::setup::run(refreshagent::setup::SetupOptions {
+        refreshagent::setup::run(refreshagent::setup::SetupOptions {
             root: root.clone(),
             path: path.clone(),
             api_url: api_url.clone(),
@@ -312,7 +349,36 @@ fn main() -> Result<()> {
             yes: *yes,
             approve_schedule: *approve_schedule,
             dry_run: *dry_run,
-        });
+        })?;
+        if !*dry_run {
+            refreshagent::automations::offer(!*yes)?;
+        }
+        return Ok(());
+    }
+    if let Some(Commands::Automations { action }) = &cli.command {
+        use refreshagent::automations;
+        match action {
+            None | Some(Automations::List) => automations::list()?,
+            Some(Automations::Track {
+                names,
+                all,
+                exclude,
+                every_hours,
+                title,
+            }) => automations::track(automations::TrackOptions {
+                names: names.clone(),
+                all: *all,
+                exclude: exclude.clone(),
+                every_hours: *every_hours,
+                title: title.clone(),
+            })?,
+            Some(Automations::Report) => automations::report()?,
+            Some(Automations::Run { name, command }) => {
+                std::process::exit(automations::run(name, command)?)
+            }
+            Some(Automations::Stop) => service::remove_reporter()?,
+        }
+        return Ok(());
     }
     if let Some(Commands::Portfolio { action }) = &cli.command {
         match action {
@@ -388,7 +454,12 @@ fn main() -> Result<()> {
     }
     let root = config::repo_root(&cli.project)?;
     match cli.command {
-        Some(Commands::Update { .. } | Commands::Portfolio { .. } | Commands::Setup { .. }) => {
+        Some(
+            Commands::Update { .. }
+            | Commands::Portfolio { .. }
+            | Commands::Setup { .. }
+            | Commands::Automations { .. },
+        ) => {
             unreachable!()
         }
         None => ui::dashboard(&root)?,

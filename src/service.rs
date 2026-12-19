@@ -101,6 +101,68 @@ pub fn install(root: &Path, preview: bool) -> Result<()> {
     Ok(())
 }
 const PORTFOLIO: &str = "refreshagent-portfolio";
+pub const REPORTER: &str = "refreshagent-automations";
+
+/// Service and timer that report how this computer's scheduled jobs are doing.
+pub fn render_reporter(exe: &Path, env: &[(&str, String)]) -> Result<(String, String)> {
+    let exe = exe.to_str().context("Non UTF-8 executable path")?;
+    if std::iter::once(exe)
+        .chain(env.iter().map(|(_, v)| v.as_str()))
+        .any(|s| s.contains(['\n', '\r', '\0']))
+    {
+        bail!("Unsupported control character in service paths");
+    }
+    let environment: String = env
+        .iter()
+        .map(|(k, v)| format!("Environment={}\n", quote(&format!("{k}={v}"))))
+        .collect();
+    Ok((
+        format!(
+            "[Unit]\nDescription=Report scheduled jobs to RefreshAgent\n\n[Service]\nType=oneshot\n{environment}ExecStart={} automations report\nTimeoutStartSec=5min\n",
+            quote(exe)
+        ),
+        format!(
+            "[Unit]\nDescription=Report scheduled jobs to RefreshAgent\n[Timer]\nOnActiveSec=15min\nOnUnitInactiveSec=15min\nUnit={REPORTER}.service\n[Install]\nWantedBy=timers.target\n"
+        ),
+    ))
+}
+
+pub fn install_reporter() -> Result<()> {
+    portfolio_preflight()?;
+    let mut env = vec![("PATH", std::env::var("PATH")?)];
+    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
+        env.push(("XDG_CONFIG_HOME", dir));
+    }
+    let (service, timer) = render_reporter(&std::env::current_exe()?, &env)?;
+    let dir = home()?.join(".config/systemd/user");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join(format!("{REPORTER}.service")), service)?;
+    let name = format!("{REPORTER}.timer");
+    fs::write(dir.join(&name), timer)?;
+    invoke("systemctl", &["--user", "daemon-reload"])?;
+    invoke("systemctl", &["--user", "enable", "--now", &name])?;
+    println!("Results will be sent every 15 minutes. Stop with `refreshagent automations stop`.");
+    Ok(())
+}
+
+pub fn remove_reporter() -> Result<()> {
+    let name = format!("{REPORTER}.timer");
+    let dir = home()?.join(".config/systemd/user");
+    if !dir.join(&name).exists() {
+        println!("The reporting timer is not installed.");
+        return Ok(());
+    }
+    invoke("systemctl", &["--user", "disable", "--now", &name])?;
+    for file in [name, format!("{REPORTER}.service")] {
+        let path = dir.join(file);
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+    }
+    invoke("systemctl", &["--user", "daemon-reload"])?;
+    println!("Reporting stopped. RefreshAgent will show these jobs as missed unless you pause or remove them there.");
+    Ok(())
+}
 
 /// Units for the portfolio scheduler: (service file, contents, timer contents on Linux).
 pub fn render_portfolio(

@@ -1,6 +1,7 @@
 #[cfg(not(unix))]
 compile_error!("RefreshAgent currently supports macOS and Linux only");
 pub mod agent;
+pub mod automations;
 pub mod cloud;
 pub mod config;
 pub mod fleet;

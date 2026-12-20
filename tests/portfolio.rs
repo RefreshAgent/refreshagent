@@ -420,6 +420,91 @@ fn an_empty_run_reports_why_and_refused_edits_are_not_called_a_decision() {
         .ends_with("I could not edit the title."));
 }
 
+/// A GitHub remote and a stand-in `gh` whose answers the test sets.
+fn autopilot(w: &World) -> PathBuf {
+    let remote = w.dir.path().join("remote.git");
+    git(
+        w.dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    git(
+        &w.repo("one.com"),
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    let view = w.dir.path().join("pr.json");
+    w.agent(
+        "gh",
+        &format!(
+            "echo \"$@\" >> \"$HOME/gh.log\"\ncase \"$2\" in create) echo https://github.com/o/one/pull/9 ;; view) cat {} ;; esac",
+            view.display()
+        ),
+    );
+    let raw = fs::read_to_string(w.manifest()).unwrap();
+    fs::write(
+        w.manifest(),
+        raw.replace("delivery = \"review\"", "delivery = \"autopilot\""),
+    )
+    .unwrap();
+    view
+}
+
+#[test]
+fn autopilot_merges_once_checks_pass_and_reports_failed_checks() {
+    let w = World::new(&["one.com"]);
+    w.schedule(&[(1, "one.com", "codex")], "true");
+    let view = autopilot(&w);
+    let gh_log = || fs::read_to_string(w.dir.path().join("gh.log")).unwrap_or_default();
+    let checks = |rollup: &str| {
+        fs::write(
+            &view,
+            format!(r#"{{"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":{rollup}}}"#),
+        )
+        .unwrap()
+    };
+
+    assert!(w.tick().contains("one.com :: weekly-improvement: merging"));
+    checks(r#"[{"name":"ci","status":"IN_PROGRESS","conclusion":""}]"#);
+    let out = w.tick();
+    assert!(out.contains("waiting for the checks"), "{out}");
+    assert!(!gh_log().contains("pr merge"));
+
+    checks(r#"[{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]"#);
+    let out = w.tick();
+    assert!(out.contains("Checks passed, merged"), "{out}");
+    assert!(gh_log().contains("pr merge https://github.com/o/one/pull/9 --squash --delete-branch"));
+    // The site is free again, so the next run starts in the same check.
+    assert_eq!(w.sent("next-improvement").len(), 2);
+
+    checks(r#"[{"name":"ci","status":"COMPLETED","conclusion":"FAILURE"}]"#);
+    let out = w.tick();
+    assert!(out.contains("Checks failed: ci"), "{out}");
+    let failed = w
+        .sent("work-receipts")
+        .into_iter()
+        .find(|r| r["delivery_status"] == "failed")
+        .unwrap();
+    assert!(failed["external_run_id"]
+        .as_str()
+        .unwrap()
+        .ends_with("-merge"));
+}
+
+#[test]
+fn autopilot_leaves_risky_changes_for_the_owner() {
+    let w = World::new(&["one.com"]);
+    w.agent(
+        "codex",
+        "[ \"$1\" = --version ] && exit 0\necho '{}' > package.json",
+    );
+    w.schedule(&[(1, "one.com", "codex")], "true");
+    autopilot(&w);
+    let out = w.tick();
+    assert!(
+        out.contains("It changes package.json, so it waits for you"),
+        "{out}"
+    );
+}
+
 #[test]
 fn cloud_cannot_add_an_unapproved_site() {
     let w = World::new(&["one.com"]);

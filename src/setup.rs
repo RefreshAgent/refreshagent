@@ -529,6 +529,7 @@ pub fn run(opts: SetupOptions) -> Result<()> {
     println!(
         "  Delivery: {}",
         match opts.delivery.as_str() {
+            "autopilot" => "open a pull request and merge it once its checks pass, so the change goes live without you. Changes to dependencies, database migrations or files listed under [autopilot] hold in refreshagent.toml wait for you.",
             "pull_request" => "push a branch and open a pull request. Nothing is merged.",
             "commit" => "commit to a separate local branch. Nothing is pushed.",
             _ => "keep each change in a separate local worktree for you to review.",

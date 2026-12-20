@@ -156,6 +156,20 @@ missing titles/descriptions, duplicate titles, and empty Markdown/HTML links.
 These are candidate findings: the local agent must verify template behavior
 before editing. Scores are transparent local heuristics, not ranking factors.
 
+Scheduled runs use **autopilot** delivery by default. Each change gets a pull request, and a
+later check merges it once GitHub's checks pass. If the checks fail or conflict, the run is
+reported as failed, and RefreshAgent asks the next run to repair it. A site waits while its pull
+request is open. Changes to dependencies, lockfiles, database migrations or `refreshagent.toml`
+always wait for you, as do paths listed in `refreshagent.toml`:
+
+```toml
+[autopilot]
+hold = ["src/billing/**"]
+```
+
+Autopilot needs the GitHub CLI signed in. Use `--delivery pull_request` to merge yourself, or
+`review` to keep changes on this computer.
+
 Runs use isolated Git worktrees in `~/.local/share/refreshagent/worktrees` (or under
 `$XDG_DATA_HOME`). They are outside `.git` because some agents refuse to edit files there.
 The original checkout remains available. Run history contains the worktree,

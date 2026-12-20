@@ -110,8 +110,8 @@ pub struct ScheduleConfig {
 }
 
 pub fn validate_delivery(delivery: &str) -> Result<()> {
-    if !["review", "commit", "pull_request"].contains(&delivery) {
-        bail!("--delivery must be one of: review, commit, pull_request");
+    if !["autopilot", "review", "commit", "pull_request"].contains(&delivery) {
+        bail!("--delivery must be one of: autopilot, review, commit, pull_request");
     }
     Ok(())
 }

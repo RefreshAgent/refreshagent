@@ -44,8 +44,9 @@ enum Commands {
         /// Weekly run limit for each newly created AI pool.
         #[arg(long, default_value_t = 3)]
         weekly_budget: i32,
-        /// review (default), commit, or pull_request.
-        #[arg(long, default_value = "review")]
+        /// autopilot (default): open a pull request and merge it once its checks pass.
+        /// Or review, commit, or pull_request.
+        #[arg(long, default_value = "autopilot")]
         delivery: String,
         #[arg(long, default_value_t = 30)]
         timeout_minutes: u64,
@@ -266,8 +267,8 @@ enum Portfolio {
         /// Optional specific workstream slug (e.g. data-uk-regions).
         #[arg(long)]
         workstream: Option<String>,
-        /// Delivery policy: review (default), commit, or pull_request.
-        #[arg(long, default_value = "review")]
+        /// Delivery policy: autopilot (default), review, commit, or pull_request.
+        #[arg(long, default_value = "autopilot")]
         delivery: String,
         /// Per-run timeout in minutes (default 30).
         #[arg(long, default_value_t = 30)]

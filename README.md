@@ -123,6 +123,20 @@ If your API key is only set in the shell, add `--save-key` so background jobs ca
 `run` keeps the command's output and exit code, and a reporting problem never fails the job. For
 an uneven schedule, use the longest normal wait: a weekday job is 72 hours.
 
+### Work delivered by a bot somewhere else
+
+If a bot you cannot see delivers its work through GitHub, watch the workflow that checks it:
+
+```sh
+refreshagent automations watch example-bot --repo you/site --workflow deploy.yml \
+  --path content/research --site example.com --title "Research bot"
+```
+
+This needs Linux with systemd. It uses your own `gh` login and only reads from GitHub. The bot needs no new access. `--path`
+counts only commits that change that directory, and `--job` counts only jobs whose name starts
+with that text. It sends each result with the commit title or job names. Because the bot's
+schedule can't be seen, silence shows as unknown instead of a missed run.
+
 ## Headless use
 
 ```sh

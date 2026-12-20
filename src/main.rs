@@ -154,6 +154,38 @@ enum Automations {
         #[arg(long)]
         save_key: bool,
     },
+    /// Follow a bot that delivers work through a GitHub workflow. Only reads results, using your gh login.
+    Watch {
+        /// Short name, e.g. example-bot.
+        name: String,
+        /// OWNER/REPO
+        #[arg(long)]
+        repo: String,
+        /// Workflow file name, e.g. deploy.yml
+        #[arg(long)]
+        workflow: String,
+        /// Defaults to the repository's main branch.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Count only commits that change this file or directory.
+        #[arg(long, conflicts_with = "job")]
+        path: Option<String>,
+        /// Count only jobs whose name starts with this.
+        #[arg(long)]
+        job: Option<String>,
+        /// Best guess at the longest normal wait between pieces of work, in hours.
+        #[arg(long, default_value_t = 24.0)]
+        every_hours: f64,
+        /// Name to show.
+        #[arg(long)]
+        title: Option<String>,
+        /// Website it works on, as connected in RefreshAgent.
+        #[arg(long)]
+        site: Option<String>,
+        /// Save REFRESHAGENT_API_KEY from this shell so background jobs can report.
+        #[arg(long)]
+        save_key: bool,
+    },
     /// Send the latest results now. The timer does this every 15 minutes.
     Report,
     /// Run a command and report whether it worked, e.g. run nightly-data -- ./refresh.sh
@@ -375,6 +407,33 @@ fn main() -> Result<()> {
                 exclude: exclude.clone(),
                 every_hours: *every_hours,
                 title: title.clone(),
+                save_key: *save_key,
+            })?,
+            Some(Automations::Watch {
+                name,
+                repo,
+                workflow,
+                branch,
+                path,
+                job,
+                every_hours,
+                title,
+                site,
+                save_key,
+            }) => automations::watch(automations::WatchOptions {
+                name: name.clone(),
+                title: title.clone(),
+                site: site.clone(),
+                every_hours: *every_hours,
+                branch: branch.clone(),
+                watch: refreshagent::github::Watch {
+                    repo: repo.clone(),
+                    workflow: workflow.clone(),
+                    branch: String::new(),
+                    path: path.clone(),
+                    job: job.clone(),
+                    settled: None,
+                },
                 save_key: *save_key,
             })?,
             Some(Automations::Report) => automations::report()?,

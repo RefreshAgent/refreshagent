@@ -7,7 +7,7 @@
 //! jobs are wrapped with `refreshagent automations run NAME -- command`.
 
 use crate::{
-    fleet,
+    fleet, github,
     portfolio::{self, PortfolioManifest},
     service,
 };
@@ -17,7 +17,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{self, IsTerminal, Write},
     os::unix::process::ExitStatusExt,
@@ -46,6 +46,9 @@ pub struct Job {
 #[derive(Default, Serialize, Deserialize)]
 struct Tracked {
     slugs: BTreeSet<String>,
+    /// GitHub workflows watched from here, by job name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    github: BTreeMap<String, github::Watch>,
 }
 
 #[derive(Serialize)]
@@ -54,6 +57,8 @@ struct Run<'a> {
     outcome: &'a str,
     message: Option<&'a str>,
     finished_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<&'a str>,
 }
 
 fn tracked_path() -> Result<PathBuf> {
@@ -377,7 +382,10 @@ fn schedule_words(hours: Option<f64>) -> String {
 }
 
 pub fn list() -> Result<()> {
-    let tracked = load_tracked()?.slugs;
+    let Tracked {
+        slugs: tracked,
+        github,
+    } = load_tracked()?;
     let jobs = local_jobs()?;
     println!("systemd jobs ({}):", jobs.len());
     for job in &jobs {
@@ -409,6 +417,12 @@ pub fn list() -> Result<()> {
         println!("\ncron jobs ({}), which do not record results:", cron.len());
         println!("{}", cron.join("\n"));
     }
+    if !github.is_empty() {
+        println!("\nGitHub workflows ({}):", github.len());
+        for (name, watch) in &github {
+            println!("  [x] {name:<44} {} {}", watch.repo, watch.workflow);
+        }
+    }
     println!("\n[x] means it reports to RefreshAgent. Nothing was sent.");
     println!(
         "Start reporting: refreshagent automations track NAME NAME   (or --all --exclude NAME)"
@@ -418,6 +432,81 @@ pub fn list() -> Result<()> {
         "                 then change the job to: refreshagent automations run NAME -- COMMAND"
     );
     Ok(())
+}
+
+/// Background jobs do not see this shell's variables, so the key has to be saved.
+fn keep_key(save: bool) -> Result<()> {
+    let (api_url, key) = credentials()?;
+    if portfolio::credentials_stored(&key) {
+        return Ok(());
+    }
+    let file = portfolio::default_env_path()?;
+    if !save {
+        bail!(
+            "Your API key is only set in this shell, so background jobs could not report. Add --save-key to save it to {} (readable only by you). Nothing was changed.",
+            file.display()
+        );
+    }
+    portfolio::store_credentials(&api_url, &key)?;
+    println!("Saved your API key to {}.", file.display());
+    Ok(())
+}
+
+pub struct WatchOptions {
+    pub name: String,
+    pub title: Option<String>,
+    pub site: Option<String>,
+    pub every_hours: f64,
+    pub branch: Option<String>,
+    pub watch: github::Watch,
+    pub save_key: bool,
+}
+
+/// Follow work that a bot delivers through a GitHub workflow. Only reads from GitHub.
+pub fn watch(mut opts: WatchOptions) -> Result<()> {
+    if opts.name.is_empty() || slug(&opts.name) != opts.name {
+        bail!(
+            "Use lowercase letters, numbers and hyphens for the name, e.g. '{}'.",
+            slug(&opts.name)
+        );
+    }
+    let mut tracked = load_tracked()?;
+    if tracked.slugs.contains(&opts.name) && !tracked.github.contains_key(&opts.name) {
+        bail!(
+            "'{}' is already a job on this computer. Choose another name.",
+            opts.name
+        );
+    }
+    opts.watch.check()?;
+    opts.watch.branch = match opts.branch {
+        Some(branch) => branch,
+        None => opts.watch.default_branch()?,
+    };
+    // Read it once first, so a wrong name leaves nothing half set up.
+    let latest = opts.watch.latest()?;
+    service::portfolio_preflight()?;
+    keep_key(opts.save_key)?;
+    let mut body = json!({
+        "slug": opts.name,
+        "name": opts.title.as_deref().unwrap_or(&opts.name),
+        "every_hours": opts.every_hours,
+        "schedule_confirmed": false,
+        "location": "GitHub Actions",
+    });
+    if let Some(site) = &opts.site {
+        body["site_url"] = json!(site);
+    }
+    let _: Value = call("/track", Some(&body))?;
+    tracked.slugs.insert(opts.name.clone());
+    tracked.github.insert(opts.name.clone(), opts.watch);
+    save_tracked(&tracked)?;
+    match latest {
+        Some(found) => println!("Watching {}. Latest: {}", opts.name, found.message),
+        None => println!("Watching {}. No finished work found yet.", opts.name),
+    }
+    println!("The bot's own schedule can't be seen from here, so silence shows as unknown, not as a missed run.");
+    report()?;
+    service::install_reporter()
 }
 
 pub struct TrackOptions {
@@ -491,19 +580,7 @@ pub fn track(opts: TrackOptions) -> Result<()> {
         // Check first, so a failure here leaves nothing half set up.
         service::portfolio_preflight()?;
     }
-    // Background jobs do not see this shell's variables.
-    let (api_url, key) = credentials()?;
-    if !portfolio::credentials_stored(&key) {
-        let file = portfolio::default_env_path()?;
-        if !opts.save_key {
-            bail!(
-                "Your API key is only set in this shell, so background jobs could not report. Add --save-key to save it to {} (readable only by you). Nothing was changed.",
-                file.display()
-            );
-        }
-        portfolio::store_credentials(&api_url, &key)?;
-        println!("Saved your API key to {}.", file.display());
-    }
+    keep_key(opts.save_key)?;
     let mut tracked = load_tracked()?;
     for (job, place) in &chosen {
         let _: Value = call(
@@ -538,7 +615,10 @@ pub fn report() -> Result<()> {
     struct Health {
         automations: Vec<Row>,
     }
-    let here = load_tracked()?.slugs;
+    let Tracked {
+        slugs: here,
+        github,
+    } = load_tracked()?;
     if here.is_empty() {
         println!("No jobs on this computer are tracked. Run `refreshagent automations`.");
         return Ok(());
@@ -550,9 +630,19 @@ pub fn report() -> Result<()> {
         .filter(|r| r.source == "reported")
         .map(|r| r.slug)
         .collect();
+    let mut found = vec![];
+    for (name, watch) in github.iter().filter(|(name, _)| known.contains(*name)) {
+        // One repository that cannot be read must not stop the others.
+        match watch.latest() {
+            Ok(Some(outcome)) => found.push((name, outcome)),
+            Ok(None) => {}
+            Err(error) => eprintln!("{name} was not checked: {error:#}"),
+        }
+    }
     let jobs = local_jobs()?;
-    let runs: Vec<Run> = jobs
+    let mut runs: Vec<Run> = jobs
         .iter()
+        .filter(|j| !github.contains_key(&j.slug))
         .filter(|j| here.contains(&j.slug) && known.contains(&j.slug))
         .filter_map(|j| {
             Some(Run {
@@ -560,9 +650,17 @@ pub fn report() -> Result<()> {
                 outcome: if j.ok { "success" } else { "failed" },
                 message: j.message.as_deref(),
                 finished_at: stamp(j.finished_at?),
+                run_id: None,
             })
         })
         .collect();
+    runs.extend(found.iter().map(|(name, outcome)| Run {
+        slug: name,
+        outcome: outcome.result,
+        message: Some(&outcome.message),
+        finished_at: stamp(outcome.finished_at),
+        run_id: Some(&outcome.id),
+    }));
     for batch in runs.chunks(MAX_REPORTS) {
         let _: Value = call("/report", Some(&json!({ "runs": batch })))?;
     }
@@ -597,6 +695,7 @@ pub fn run(name: &str, command: &[String]) -> Result<i32> {
         outcome: if code == 0 { "success" } else { "failed" },
         message: message.as_deref(),
         finished_at: stamp(Utc::now()),
+        run_id: None,
     }]});
     for wait in [2, 10, 0] {
         match call::<Value>("/report", Some(&body)) {

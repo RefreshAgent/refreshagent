@@ -463,6 +463,9 @@ fn autopilot_merges_once_checks_pass_and_reports_failed_checks() {
     };
 
     assert!(w.tick().contains("one.com :: weekly-improvement: merging"));
+    // GitHub may not have started the checks yet.
+    checks("[]");
+    assert!(w.tick().contains("waiting for the checks"));
     checks(r#"[{"name":"ci","status":"IN_PROGRESS","conclusion":""}]"#);
     let out = w.tick();
     assert!(out.contains("waiting for the checks"), "{out}");
@@ -471,13 +474,14 @@ fn autopilot_merges_once_checks_pass_and_reports_failed_checks() {
     checks(r#"[{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]"#);
     let out = w.tick();
     assert!(out.contains("Checks passed, merged"), "{out}");
-    assert!(gh_log().contains("pr merge https://github.com/o/one/pull/9 --squash --delete-branch"));
+    assert!(gh_log().contains("pr merge https://github.com/o/one/pull/9 --squash"));
     // The site is free again, so the next run starts in the same check.
     assert_eq!(w.sent("next-improvement").len(), 2);
 
     checks(r#"[{"name":"ci","status":"COMPLETED","conclusion":"FAILURE"}]"#);
     let out = w.tick();
     assert!(out.contains("Checks failed: ci"), "{out}");
+    assert!(gh_log().contains("pr close https://github.com/o/one/pull/9 --delete-branch"));
     let failed = w
         .sent("work-receipts")
         .into_iter()

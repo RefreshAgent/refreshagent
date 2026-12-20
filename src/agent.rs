@@ -194,8 +194,11 @@ pub fn execute(
             }
         }
         if let Some(status) = child.try_wait()? {
-            // Flush buffered final events; never wait indefinitely on inherited pipes.
-            for line in rx.try_iter() {
+            // The readers may still hold the last lines, so wait for them to finish. A
+            // background process can keep a pipe open, so never wait more than a few seconds.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
                 if bytes <= 10_000_000 {
                     bytes += line.len();
                     writeln!(output, "{line}")?;

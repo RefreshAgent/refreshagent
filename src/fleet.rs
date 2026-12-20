@@ -308,6 +308,8 @@ fn read_checks(rollup: &serde_json::Value) -> Checks {
 
 /// How long autopilot waits for checks before treating the pull request as stuck.
 const MERGE_WAIT_SECONDS: u64 = 24 * 3600;
+/// A new pull request can show no checks before GitHub has started them.
+const CHECKS_START_SECONDS: u64 = 10 * 60;
 
 #[derive(Debug, Clone, Deserialize)]
 struct LocalSurfaceDecl {
@@ -1800,25 +1802,48 @@ fn merge_step(
         _ => {}
     }
     let waited = runner::now().saturating_sub(record.finished.unwrap_or(record.started));
+    let no_checks = view["statusCheckRollup"]
+        .as_array()
+        .is_none_or(|checks| checks.is_empty());
+    if no_checks && waited < CHECKS_START_SECONDS {
+        return Ok(None);
+    }
+    // Close a pull request that cannot be merged, so the repair run starts clean.
+    let give_up = |reason: String| -> Result<Option<(&'static str, String)>> {
+        let _ = gh(&[
+            "pr",
+            "close",
+            url,
+            "--delete-branch",
+            "--comment",
+            &format!("RefreshAgent autopilot closed this: {reason}. The next run will repair it."),
+        ]);
+        Ok(Some(("failed", reason)))
+    };
     match read_checks(&view["statusCheckRollup"]) {
-        Checks::Failed(names) => Ok(Some((
-            "failed",
-            format!("Checks failed: {}", names.join(", ")),
-        ))),
+        Checks::Failed(names) => give_up(format!("Checks failed: {}", names.join(", "))),
         Checks::Pending if waited < MERGE_WAIT_SECONDS => Ok(None),
-        Checks::Pending => Ok(Some((
-            "failed",
-            "Checks did not finish within a day".into(),
-        ))),
+        Checks::Pending => give_up("Checks did not finish within a day".into()),
         Checks::Passed => match view["mergeable"].as_str() {
-            Some("CONFLICTING") => Ok(Some((
-                "failed",
-                "It conflicts with newer work, so it could not be merged".into(),
-            ))),
+            Some("CONFLICTING") => {
+                give_up("It conflicts with newer work, so it could not be merged".into())
+            }
             // GitHub is still working it out.
             Some("UNKNOWN") if waited < MERGE_WAIT_SECONDS => Ok(None),
             _ => {
-                gh(&["pr", "merge", url, "--squash", "--delete-branch"])?;
+                gh(&["pr", "merge", url, "--squash"])?;
+                // The work is on GitHub now. A branch left behind is only clutter.
+                let _ = runner::git(repo, &["push", "origin", "--delete", &record.branch]);
+                let _ = runner::git(
+                    repo,
+                    &[
+                        "worktree",
+                        "remove",
+                        "--force",
+                        &record.worktree.to_string_lossy(),
+                    ],
+                );
+                let _ = runner::git(repo, &["branch", "-D", &record.branch]);
                 Ok(Some(("merged", "Checks passed, merged".into())))
             }
         },

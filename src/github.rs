@@ -18,6 +18,9 @@ pub struct Watch {
     /// Only jobs whose name starts with this count as the bot's work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<String>,
+    /// The last commit that passed and was reported. Later runs cannot change its result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +31,8 @@ pub struct Outcome {
     pub finished_at: DateTime<Utc>,
     /// The same work always gets the same ID, so it counts once.
     pub id: String,
+    /// The commit this result settles for good.
+    pub settles: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -179,6 +184,9 @@ impl Watch {
         let Some(commit) = commits.first() else {
             return Ok(None);
         };
+        if self.settled.as_ref() == Some(&commit.sha) {
+            return Ok(None);
+        }
         let title = commit.commit.message.lines().next().unwrap_or_default();
         judge_commit(
             &commit.sha,
@@ -226,6 +234,7 @@ pub fn judge_commit(
                 message: format!("Passed: {title} ({short})"),
                 finished_at: run.updated_at,
                 id: format!("{sha}:passed"),
+                settles: Some(sha.into()),
             }));
         }
         waiting = !finished;
@@ -239,6 +248,7 @@ pub fn judge_commit(
         message: format!("Blocked by a failed check: {title} ({short})"),
         finished_at: run.updated_at,
         id: format!("{sha}:failed"),
+        settles: None,
     }))
 }
 
@@ -279,6 +289,7 @@ pub fn judge_run(run: &Run, prefix: Option<&str>, jobs: &[Job]) -> Outcome {
         message,
         finished_at: run.updated_at,
         id: format!("run-{}", run.id),
+        settles: None,
     }
 }
 
@@ -319,7 +330,7 @@ mod tests {
         let blocked = run(2, "abcdef123", 10, Some("failure"));
         let mut runs = vec![run(1, "older", 5, Some("success")), blocked];
         let first = judge(&runs).unwrap();
-        assert_eq!(first.result, "failed");
+        assert_eq!((first.result, first.settles.is_none()), ("failed", true));
         assert!(first.message.contains("Add a pub (abcdef1)"));
         // The fix is still running, then passes. Later passes do not change the result.
         runs.push(run(3, "fix", 12, None));
@@ -327,6 +338,7 @@ mod tests {
         runs[2] = run(3, "fix", 12, Some("success"));
         let fixed = judge(&runs).unwrap();
         assert_eq!((fixed.result, fixed.finished_at), ("success", at(13)));
+        assert_eq!(fixed.settles.as_deref(), Some("abcdef123"));
         runs.push(run(4, "unrelated", 20, Some("success")));
         runs.push(run(5, "unrelated", 30, Some("failure")));
         assert_eq!(judge(&runs), Some(fixed));
@@ -394,6 +406,7 @@ mod tests {
             branch: "main".into(),
             path: None,
             job: None,
+            settled: None,
         };
         assert!(watch("owner/site", "deploy.yml").check().is_ok());
         for (repo, workflow) in [

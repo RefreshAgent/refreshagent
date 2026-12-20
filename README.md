@@ -132,7 +132,7 @@ refreshagent automations watch example-bot --repo you/site --workflow deploy.yml
   --path content/research --site example.com --title "Research bot"
 ```
 
-This uses your own `gh` login and only reads from GitHub. The bot needs no new access. `--path`
+This needs Linux with systemd. It uses your own `gh` login and only reads from GitHub. The bot needs no new access. `--path`
 counts only commits that change that directory, and `--job` counts only jobs whose name starts
 with that text. It sends each result with the commit title or job names. Because the bot's
 schedule can't be seen, silence shows as unknown instead of a missed run.

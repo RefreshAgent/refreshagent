@@ -464,6 +464,9 @@ pub struct WatchOptions {
 
 /// Follow work that a bot delivers through a GitHub workflow. Only reads from GitHub.
 pub fn watch(mut opts: WatchOptions) -> Result<()> {
+    if std::env::consts::OS != "linux" {
+        bail!("Watching GitHub workflows needs a Linux computer with systemd for now. Nothing was changed.");
+    }
     if opts.name.is_empty() || slug(&opts.name) != opts.name {
         bail!(
             "Use lowercase letters, numbers and hyphens for the name, e.g. '{}'.",
@@ -663,6 +666,19 @@ pub fn report() -> Result<()> {
     }));
     for batch in runs.chunks(MAX_REPORTS) {
         let _: Value = call("/report", Some(&json!({ "runs": batch })))?;
+    }
+    let settled: Vec<_> = found
+        .iter()
+        .filter_map(|(name, outcome)| Some((*name, outcome.settles.as_ref()?)))
+        .collect();
+    if !settled.is_empty() {
+        let mut tracked = load_tracked()?;
+        for (name, sha) in settled {
+            if let Some(watch) = tracked.github.get_mut(name) {
+                watch.settled = Some(sha.clone());
+            }
+        }
+        save_tracked(&tracked)?;
     }
     println!("Reported {} job(s).", runs.len());
     Ok(())

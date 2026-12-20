@@ -432,6 +432,7 @@ fn main() -> Result<()> {
                     branch: String::new(),
                     path: path.clone(),
                     job: job.clone(),
+                    settled: None,
                 },
                 save_key: *save_key,
             })?,

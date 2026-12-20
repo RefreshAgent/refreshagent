@@ -96,6 +96,48 @@ pub fn command_for_adapter(
     cmd.current_dir(work).stdin(Stdio::null());
     Ok(cmd)
 }
+/// What the agent said at the end, and the edits its own permission rules refused.
+#[derive(Debug, Default, PartialEq)]
+pub struct FinalReport {
+    pub message: Option<String>,
+    pub refused_edits: usize,
+}
+
+/// Read the event log of an adapter with JSON output. Other adapters give an empty report.
+pub fn final_report(log: &Path) -> FinalReport {
+    let mut report = FinalReport::default();
+    let Ok(file) = std::fs::File::open(log) else {
+        return report;
+    };
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let said = match event["type"].as_str() {
+            Some("result") => {
+                report.refused_edits = event["permission_denials"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|d| {
+                        ["Edit", "Write", "MultiEdit", "NotebookEdit"]
+                            .contains(&d["tool_name"].as_str().unwrap_or(""))
+                    })
+                    .count();
+                event["result"].as_str()
+            }
+            Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                event["item"]["text"].as_str()
+            }
+            _ => None,
+        };
+        if let Some(text) = said.map(str::trim).filter(|t| !t.is_empty()) {
+            report.message = Some(text.chars().take(1500).collect());
+        }
+    }
+    report
+}
+
 // Every child gets a process group: timeout/cancellation kills descendants too.
 pub fn execute(
     mut cmd: Command,

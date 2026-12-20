@@ -156,7 +156,8 @@ missing titles/descriptions, duplicate titles, and empty Markdown/HTML links.
 These are candidate findings: the local agent must verify template behavior
 before editing. Scores are transparent local heuristics, not ranking factors.
 
-Runs use isolated Git worktrees under the repository's Git metadata directory.
+Runs use isolated Git worktrees in `~/.local/share/refreshagent/worktrees` (or under
+`$XDG_DATA_HOME`). They are outside `.git` because some agents refuse to edit files there.
 The original checkout remains available. Run history contains the worktree,
 branch, task, event log, validation logs and diff. Inspect those logs with normal
 file tools; they may contain private content and agent output.

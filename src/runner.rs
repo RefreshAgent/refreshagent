@@ -49,6 +49,21 @@ pub fn state_dir(root: &Path) -> Result<PathBuf> {
         .canonicalize()?
         .join("refreshagent"))
 }
+/// Where agents work. Outside `.git`, because some agents refuse to edit anything below it.
+pub fn new_worktree_path(root: &Path, id: &str) -> Result<PathBuf> {
+    let data = match std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => {
+            PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local/share")
+        }
+    };
+    let dir = data.join("refreshagent/worktrees");
+    fs::create_dir_all(&dir)?;
+    // Every repository shares this folder, so its name keeps runs apart.
+    let repo = root.canonicalize()?;
+    let name = repo.file_name().unwrap_or_default().to_string_lossy();
+    Ok(dir.join(format!("{name}-{id}")))
+}
 pub fn history(root: &Path) -> Result<Vec<Run>> {
     let path = state_dir(root)?.join("runs");
     if !path.exists() {
@@ -142,8 +157,7 @@ pub fn run(
     let id = format!("{}-{}", now(), std::process::id());
     let dir = state.join("runs").join(&id);
     fs::create_dir_all(&dir)?;
-    let work = state.join("worktrees").join(&id);
-    fs::create_dir_all(work.parent().unwrap())?;
+    let work = new_worktree_path(root, &id)?;
     let branch = format!("refreshagent/{id}");
     let base = git(root, &["rev-parse", "HEAD"])?;
     git(

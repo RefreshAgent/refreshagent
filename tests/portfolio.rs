@@ -379,6 +379,48 @@ fn failed_runs_are_retried_automatically_but_not_forever() {
 }
 
 #[test]
+fn agents_work_outside_the_git_folder() {
+    let w = World::new(&["one.com"]);
+    // Claude refuses to edit anything below `.git`.
+    w.agent(
+        "claude",
+        "[ \"$1\" = --version ] && exit 0\ncase \"$PWD\" in */.git/*) ;; *) echo improved > content/page.md ;; esac",
+    );
+    w.schedule(&[(1, "one.com", "claude-code")], "true");
+    let out = w.tick();
+    assert!(out.contains("Ready for local review"), "{out}");
+}
+
+#[test]
+fn an_empty_run_reports_why_and_refused_edits_are_not_called_a_decision() {
+    let w = World::new(&["one.com"]);
+    let says = |event: &str| {
+        w.agent(
+            "codex",
+            &format!("[ \"$1\" = --version ] && exit 0\necho '{event}'"),
+        )
+    };
+    w.schedule(&[(1, "one.com", "codex")], "true");
+    says(
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"No page data was supplied."}}"#,
+    );
+    w.tick();
+    says(
+        r#"{"type":"result","result":"I could not edit the title.","permission_denials":[{"tool_name":"Bash"},{"tool_name":"Edit"}]}"#,
+    );
+    let out = w.tick();
+    assert!(out.contains("refused 1 edit(s)"), "{out}");
+    let sent = w.sent("work-receipts");
+    assert_eq!(sent[0]["delivery_status"], "no_op");
+    assert_eq!(sent[0]["follow_up"], "No page data was supplied.");
+    assert_eq!(sent[1]["delivery_status"], "blocked");
+    assert!(sent[1]["follow_up"]
+        .as_str()
+        .unwrap()
+        .ends_with("I could not edit the title."));
+}
+
+#[test]
 fn cloud_cannot_add_an_unapproved_site() {
     let w = World::new(&["one.com"]);
     w.schedule(&[(1, "one.com", "codex")], "true");

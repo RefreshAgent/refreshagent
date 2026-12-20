@@ -2,6 +2,13 @@ use refreshagent::{agent, config::Config, runner, scan, service};
 use std::{fs, process::Command, time::Duration};
 use tempfile::TempDir;
 fn repo() -> TempDir {
+    // Keep test worktrees out of the real home folder.
+    static DATA: std::sync::LazyLock<TempDir> = std::sync::LazyLock::new(|| {
+        let dir = TempDir::new().unwrap();
+        std::env::set_var("XDG_DATA_HOME", dir.path());
+        dir
+    });
+    std::sync::LazyLock::force(&DATA);
     let t = TempDir::new().unwrap();
     for args in [
         vec!["init", "-b", "main"],

@@ -216,7 +216,100 @@ pub struct WorkReceiptResponse {
 struct LocalSiteManifest {
     #[serde(default)]
     surface: Vec<LocalSurfaceDecl>,
+    #[serde(default)]
+    autopilot: AutopilotPolicy,
 }
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct AutopilotPolicy {
+    /// Paths whose changes always wait for the owner, as well as the built-in list.
+    #[serde(default)]
+    hold: Vec<String>,
+}
+
+/// Changes here can break a build or a database in ways checks often miss.
+const HOLD_BY_DEFAULT: &[&str] = &[
+    "**/migrations/**",
+    "migration/**",
+    "**/Cargo.toml",
+    "**/Cargo.lock",
+    "**/package.json",
+    "**/package-lock.json",
+    "**/bun.lock",
+    "**/bun.lockb",
+    "**/pnpm-lock.yaml",
+    "**/yarn.lock",
+    "**/requirements*.txt",
+    "**/pyproject.toml",
+    "**/Dockerfile",
+    "**/docker-compose*.yml",
+    "refreshagent.toml",
+];
+
+/// The first changed file that autopilot must not merge on its own.
+fn held_path(repo: &Path, changed: &[String]) -> Option<String> {
+    let mut hold: Vec<String> = HOLD_BY_DEFAULT.iter().map(|p| p.to_string()).collect();
+    if let Some(policy) = fs::read_to_string(repo.join("refreshagent.toml"))
+        .ok()
+        .and_then(|raw| toml::from_str::<LocalSiteManifest>(&raw).ok())
+    {
+        hold.extend(policy.autopilot.hold);
+    }
+    changed
+        .iter()
+        .find(|path| {
+            let segments: Vec<&str> = path.split('/').collect();
+            hold.iter().any(|raw| {
+                let pattern: Vec<&str> = raw.trim().trim_start_matches("./").split('/').collect();
+                segments_match(&pattern, &segments)
+            })
+        })
+        .cloned()
+}
+
+/// What GitHub says about a pull request's checks.
+#[derive(Debug, PartialEq)]
+enum Checks {
+    Passed,
+    Pending,
+    Failed(Vec<String>),
+}
+
+fn read_checks(rollup: &serde_json::Value) -> Checks {
+    let mut failed = vec![];
+    let mut pending = false;
+    for check in rollup.as_array().into_iter().flatten() {
+        let name = check["name"]
+            .as_str()
+            .or(check["context"].as_str())
+            .unwrap_or("check");
+        // Check runs have status and conclusion; older commit statuses have state.
+        let state = check["conclusion"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .or(check["state"].as_str())
+            .unwrap_or("");
+        let done = check["status"].as_str().is_none_or(|s| s == "COMPLETED");
+        match state {
+            "SUCCESS" | "SKIPPED" | "NEUTRAL" if done => {}
+            "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED"
+            | "STARTUP_FAILURE" => failed.push(name.to_string()),
+            _ => pending = true,
+        }
+    }
+    if !failed.is_empty() {
+        Checks::Failed(failed)
+    } else if pending {
+        Checks::Pending
+    } else {
+        Checks::Passed
+    }
+}
+
+/// How long autopilot waits for checks before treating the pull request as stuck.
+const MERGE_WAIT_SECONDS: u64 = 24 * 3600;
+/// A new pull request can show no checks before GitHub has started them.
+const CHECKS_START_SECONDS: u64 = 10 * 60;
 
 #[derive(Debug, Clone, Deserialize)]
 struct LocalSurfaceDecl {
@@ -755,8 +848,8 @@ pub struct FleetRecord {
     pub started: u64,
     #[serde(default)]
     pub finished: Option<u64>,
-    /// running | review | committed | pull_request | no_change | failed | blocked |
-    /// baseline_failed | accepted | dismissed
+    /// running | review | committed | pull_request | merging | merged | no_change | failed |
+    /// blocked | baseline_failed | accepted | dismissed
     pub status: String,
     #[serde(default)]
     pub detail: String,
@@ -882,6 +975,12 @@ pub fn local_blocker(
                 current.trim()
             )));
         }
+    }
+    if let Some(run) = history.iter().find(|r| r.status == "merging") {
+        return Ok(Some(format!(
+            "waiting for the checks on {} before merging it",
+            run.detail
+        )));
     }
     if let Some(run) = history.iter().find(|r| r.status == "review") {
         return Ok(Some(format!(
@@ -1254,7 +1353,8 @@ impl Fleet {
     fn execute(&self, pools: &[String]) -> Result<(Vec<String>, bool)> {
         let _installation_lock = crate::update::execution_lock()?;
         agent::reset_cancellation();
-        let mut results = self.resend_receipts();
+        let mut results = self.advance_merges();
+        results.extend(self.resend_receipts());
         let alloc = fetch_portfolio_allocation(&self.api_url, &self.api_key)?;
         let mut ok = true;
         for pool in pools {
@@ -1272,6 +1372,47 @@ impl Fleet {
             }
         }
         Ok((results, ok))
+    }
+
+    /// Merge autopilot pull requests whose checks passed. Failures go back to Cloud as a
+    /// failed run, so the next run repairs them.
+    fn advance_merges(&self) -> Vec<String> {
+        let mut lines = vec![];
+        for site in &self.manifest.sites {
+            let repo = Path::new(&site.local_path);
+            for mut record in fleet_history(repo).unwrap_or_default() {
+                if record.status != "merging" {
+                    continue;
+                }
+                let url = record.detail.clone();
+                let (status, detail) = match merge_step(repo, &url, &record) {
+                    Ok(None) => continue,
+                    Ok(Some(done)) => done,
+                    Err(e) => ("failed", format!("Could not merge {url}: {e:#}")),
+                };
+                record.status = status.into();
+                if status == "failed" {
+                    let body = serde_json::json!({
+                        "site_id": site.site_id,
+                        "external_run_id": format!("{}-merge", record.id),
+                        "contract_version": 0,
+                        "agent_identity": format!("refreshagent-cli:{}", record.pool),
+                        "attempted_work": format!("Merge {url}"),
+                        "delivery_status": "failed",
+                        "commit_or_pr_ref": url,
+                        "follow_up": detail,
+                    });
+                    record.unsent_receipt = Some(body.clone());
+                    if submit_work_receipt(&self.api_url, &self.api_key, &body).is_ok() {
+                        record.unsent_receipt = None;
+                    }
+                }
+                record.detail = format!("{detail} ({url})");
+                let _ = save_record(repo, &record);
+                lines.push(format!("{}: {}", site.canonical_host, record.detail));
+            }
+        }
+        lines
     }
 
     fn resend_receipts(&self) -> Vec<String> {
@@ -1588,6 +1729,13 @@ impl Fleet {
             "Automated RefreshAgent run (`{}`).\n\nWorkstream: `{}`\nValidation: {tests}",
             record.id, record.workstream
         );
+        let held = if self.delivery == "autopilot" {
+            let changed = runner::git(worktree, &["diff", "--name-only", "HEAD~1", "HEAD"])?;
+            let changed: Vec<String> = changed.lines().map(str::to_string).collect();
+            held_path(Path::new(&site.local_path), &changed)
+        } else {
+            None
+        };
         let pr = Command::new("gh")
             .args([
                 "pr", "create", "--head", branch, "--title", &message, "--body", &body,
@@ -1599,8 +1747,21 @@ impl Fleet {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
         Ok(match pr {
+            Some(url) if self.delivery == "autopilot" && held.is_none() => {
+                // Merged by a later check, once GitHub's checks pass.
+                Outcome::new("merging", "delivered", tests, url.clone()).at(url)
+            }
             Some(url) => {
-                Outcome::new("pull_request", "delivered", tests, format!("Opened {url}")).at(url)
+                let note = held
+                    .map(|path| format!(". It changes {path}, so it waits for you to merge it"))
+                    .unwrap_or_default();
+                Outcome::new(
+                    "pull_request",
+                    "delivered",
+                    tests,
+                    format!("Opened {url}{note}"),
+                )
+                .at(url)
             }
             None => Outcome::new(
                 "pull_request",
@@ -1612,6 +1773,80 @@ impl Fleet {
             )
             .at(format!("branch:{branch}")),
         })
+    }
+}
+
+/// One look at an autopilot pull request. `None` while its checks are still running.
+fn merge_step(
+    repo: &Path,
+    url: &str,
+    record: &FleetRecord,
+) -> Result<Option<(&'static str, String)>> {
+    let gh = |args: &[&str]| -> Result<String> {
+        let out = Command::new("gh").args(args).current_dir(repo).output()?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let view: serde_json::Value = serde_json::from_str(&gh(&[
+        "pr",
+        "view",
+        url,
+        "--json",
+        "state,mergeable,statusCheckRollup",
+    ])?)?;
+    match view["state"].as_str() {
+        Some("MERGED") => return Ok(Some(("merged", "Merged".into()))),
+        Some("CLOSED") => return Ok(Some(("dismissed", "Closed without merging".into()))),
+        _ => {}
+    }
+    let waited = runner::now().saturating_sub(record.finished.unwrap_or(record.started));
+    let no_checks = view["statusCheckRollup"]
+        .as_array()
+        .is_none_or(|checks| checks.is_empty());
+    if no_checks && waited < CHECKS_START_SECONDS {
+        return Ok(None);
+    }
+    // Close a pull request that cannot be merged, so the repair run starts clean.
+    let give_up = |reason: String| -> Result<Option<(&'static str, String)>> {
+        let _ = gh(&[
+            "pr",
+            "close",
+            url,
+            "--delete-branch",
+            "--comment",
+            &format!("RefreshAgent autopilot closed this: {reason}. The next run will repair it."),
+        ]);
+        Ok(Some(("failed", reason)))
+    };
+    match read_checks(&view["statusCheckRollup"]) {
+        Checks::Failed(names) => give_up(format!("Checks failed: {}", names.join(", "))),
+        Checks::Pending if waited < MERGE_WAIT_SECONDS => Ok(None),
+        Checks::Pending => give_up("Checks did not finish within a day".into()),
+        Checks::Passed => match view["mergeable"].as_str() {
+            Some("CONFLICTING") => {
+                give_up("It conflicts with newer work, so it could not be merged".into())
+            }
+            // GitHub is still working it out.
+            Some("UNKNOWN") if waited < MERGE_WAIT_SECONDS => Ok(None),
+            _ => {
+                gh(&["pr", "merge", url, "--squash"])?;
+                // The work is on GitHub now. A branch left behind is only clutter.
+                let _ = runner::git(repo, &["push", "origin", "--delete", &record.branch]);
+                let _ = runner::git(
+                    repo,
+                    &[
+                        "worktree",
+                        "remove",
+                        "--force",
+                        &record.worktree.to_string_lossy(),
+                    ],
+                );
+                let _ = runner::git(repo, &["branch", "-D", &record.branch]);
+                Ok(Some(("merged", "Checks passed, merged".into())))
+            }
+        },
     }
 }
 
@@ -1706,6 +1941,45 @@ mutable = false
         for path in [".env.local", ".github/workflows/x.yml", "docs/AGENTS.md"] {
             assert!(!allow(path, &[]) && !allow(path, &["**"]), "{path}");
         }
+    }
+
+    #[test]
+    fn autopilot_reads_checks_and_holds_risky_files() {
+        use serde_json::json;
+        let ok = json!({"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"});
+        let running = json!({"name": "build", "status": "IN_PROGRESS", "conclusion": ""});
+        let failed = json!({"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"});
+        let status = json!({"context": "deploy", "state": "PENDING"});
+        assert_eq!(read_checks(&json!([])), Checks::Passed);
+        assert_eq!(read_checks(&json!(null)), Checks::Passed);
+        assert_eq!(read_checks(&json!([ok.clone(), running])), Checks::Pending);
+        assert_eq!(read_checks(&json!([ok.clone(), status])), Checks::Pending);
+        assert_eq!(
+            read_checks(&json!([ok, failed])),
+            Checks::Failed(vec!["lint".into()])
+        );
+
+        let dir = TempDir::new().unwrap();
+        let held = |paths: &[&str]| {
+            held_path(
+                dir.path(),
+                &paths.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(held(&["content/a.md", "templates/b.html"]), None);
+        assert_eq!(
+            held(&["content/a.md", "Cargo.lock"]).as_deref(),
+            Some("Cargo.lock")
+        );
+        assert!(held(&["web/package.json"]).is_some());
+        assert!(held(&["migration/src/m1.rs"]).is_some());
+        fs::write(
+            dir.path().join("refreshagent.toml"),
+            "[autopilot]\nhold = [\"src/billing/**\"]\n",
+        )
+        .unwrap();
+        assert!(held(&["src/billing/stripe.rs"]).is_some());
+        assert_eq!(held(&["src/pages.rs"]), None);
     }
 
     #[test]

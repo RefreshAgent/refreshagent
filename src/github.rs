@@ -148,11 +148,21 @@ impl Watch {
                 struct Jobs {
                     jobs: Vec<Job>,
                 }
-                self.get::<Jobs>(
-                    &format!("actions/runs/{}/jobs", run.id),
-                    &[("per_page", "100")],
-                )?
-                .jobs
+                let mut all = vec![];
+                // GitHub allows at most 256 jobs per matrix, so 20 pages is far above normal use.
+                for page in 1..=20 {
+                    let page = page.to_string();
+                    let found = self.get::<Jobs>(
+                        &format!("actions/runs/{}/jobs", run.id),
+                        &[("per_page", "100"), ("page", &page)],
+                    )?;
+                    let full = found.jobs.len() == 100;
+                    all.extend(found.jobs);
+                    if !full {
+                        break;
+                    }
+                }
+                all
             }
         };
         Ok(Some(judge_run(run, self.job.as_deref(), &jobs)))

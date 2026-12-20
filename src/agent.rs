@@ -80,8 +80,9 @@ pub fn command_for_adapter(
                 "--verbose",
                 "--permission-mode",
                 "acceptEdits",
+                // The run's time limit is the real bound. Reading a site takes many steps.
                 "--max-turns",
-                "20",
+                "80",
             ]);
         }
         "antigravity" | "agy" => {

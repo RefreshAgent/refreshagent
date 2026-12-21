@@ -25,10 +25,11 @@ use crate::{
     runner,
 };
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
@@ -198,6 +199,9 @@ pub struct SubmitWorkReceiptRequest {
     pub source_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<String>,
+    /// With "limited": when the AI plan resets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1238,6 +1242,7 @@ struct Outcome {
     tests: &'static str,
     reference: Option<String>,
     detail: String,
+    retry_after: Option<DateTime<Utc>>,
 }
 
 impl Outcome {
@@ -1253,6 +1258,13 @@ impl Outcome {
             tests,
             reference: None,
             detail: detail.into(),
+            retry_after: None,
+        }
+    }
+    fn limited(message: String, reset: DateTime<Utc>) -> Self {
+        Self {
+            retry_after: Some(reset),
+            ..Self::new("limited", "limited", "not_run", message)
         }
     }
     fn at(mut self, reference: String) -> Self {
@@ -1445,6 +1457,13 @@ impl Fleet {
         if let Some(reason) = pool_capacity_blocker(alloc, pool) {
             return Ok(vec![reason]);
         }
+        // Checked before the validation build, which can take minutes.
+        if let Some(reset) = plan_limit_until(pool).filter(|t| *t > Utc::now()) {
+            return Ok(vec![format!(
+                "AI plan out of usage; trying again after {}",
+                reset.with_timezone(&chrono::Local).format("%-d %b %H:%M")
+            )]);
+        }
         let (next, mut lines) = self.choose(alloc, pool);
         match next {
             Some((ws, site)) => {
@@ -1589,7 +1608,11 @@ impl Fleet {
             commit_or_pr_ref: outcome.reference.clone(),
             source_ids: vec![],
             follow_up: Some(outcome.detail.clone()),
+            retry_after: outcome.retry_after.map(|t| t.to_rfc3339()),
         })?;
+        if let Some(reset) = outcome.retry_after {
+            set_plan_limit(pool, reset);
+        }
         // Persist the receipt before sending it so a network failure cannot lose the result.
         record.unsent_receipt = Some(receipt.clone());
         finish(&mut record, outcome.local, outcome.detail.clone())?;
@@ -1598,7 +1621,7 @@ impl Fleet {
             record.unsent_receipt = None;
             save_record(&repo, &record)?;
         }
-        if outcome.local == "no_change" {
+        if ["no_change", "limited"].contains(&outcome.local) {
             discard();
         }
         Ok(format!(
@@ -1654,8 +1677,17 @@ impl Fleet {
             worktree.display()
         );
         let cmd = agent::command_for_adapter(&pool_cfg.adapter, executable, worktree, &prompt)?;
-        agent::execute(cmd, self.timeout, &run_dir.join("events.jsonl"), None)
-            .context("Agent execution failed")?;
+        let ran = agent::execute(cmd, self.timeout, &run_dir.join("events.jsonl"), None);
+        // An AI plan out of usage is not a failed run. Nothing was tried.
+        if let Some((message, reset)) = agent::plan_limit(&run_dir.join("events.jsonl")) {
+            if snapshot(worktree)?.trim()
+                == runner::git(worktree, &["rev-parse", "HEAD^{tree}"])?.trim()
+            {
+                let reset = reset.unwrap_or_else(|| Utc::now() + chrono::Duration::hours(1));
+                return Ok(Outcome::limited(message, reset));
+            }
+        }
+        ran.context("Agent execution failed")?;
 
         if runner::git(worktree, &["rev-parse", "HEAD"])?.trim() != base.trim() {
             return Ok(Outcome::new(
@@ -1850,6 +1882,38 @@ fn merge_step(
     }
 }
 
+/// When each pool's AI plan resets, kept on this computer.
+fn plan_limits_path() -> Option<PathBuf> {
+    crate::portfolio::default_config_dir()
+        .ok()
+        .map(|d| d.join("plan-limits.json"))
+}
+
+fn plan_limit_until(pool: &str) -> Option<DateTime<Utc>> {
+    let raw = fs::read(plan_limits_path()?).ok()?;
+    let limits: BTreeMap<String, DateTime<Utc>> = serde_json::from_slice(&raw).ok()?;
+    limits.get(pool).copied()
+}
+
+fn set_plan_limit(pool: &str, reset: DateTime<Utc>) {
+    let Some(path) = plan_limits_path() else {
+        return;
+    };
+    let mut limits: BTreeMap<String, DateTime<Utc>> = fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default();
+    limits.retain(|_, until| *until > Utc::now());
+    limits.insert(pool.into(), reset);
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(
+        &path,
+        serde_json::to_vec_pretty(&limits).unwrap_or_default(),
+    );
+}
+
 fn validate(cmd: &str, worktree: &Path, log: &Path) -> Result<()> {
     let mut c = Command::new("sh");
     c.args(["-c", cmd]).current_dir(worktree);
@@ -1980,6 +2044,45 @@ mutable = false
         .unwrap();
         assert!(held(&["src/billing/stripe.rs"]).is_some());
         assert_eq!(held(&["src/pages.rs"]), None);
+    }
+
+    #[test]
+    fn plan_limit_reset_times_are_read_from_agent_messages() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 20, 22, 0, 0)
+            .unwrap();
+        let at = |text: &str| {
+            agent::reset_time(text, now).map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%d %H:%M")
+                    .to_string()
+            })
+        };
+        assert_eq!(
+            at("You have hit your usage limit. Try again at 11:54 PM.").as_deref(),
+            Some("20 23:54")
+        );
+        assert_eq!(
+            at("You've hit your limit · resets 3am (Europe/Madrid)").as_deref(),
+            Some("21 03:00")
+        );
+        assert_eq!(
+            at("Session limit reached ∙ resets 9:30pm").as_deref(),
+            Some("21 21:30")
+        );
+        assert_eq!(
+            at("Claude AI usage limit reached|1797811200"),
+            Some(
+                chrono::Utc
+                    .timestamp_opt(1797811200, 0)
+                    .unwrap()
+                    .with_timezone(&chrono::Local)
+                    .format("%d %H:%M")
+                    .to_string()
+            )
+        );
+        assert_eq!(at("You have hit your usage limit."), None);
     }
 
     #[test]

@@ -510,6 +510,29 @@ fn autopilot_leaves_risky_changes_for_the_owner() {
 }
 
 #[test]
+fn a_plan_out_of_usage_waits_for_its_reset_without_a_failed_run() {
+    let w = World::new(&["one.com"]);
+    w.agent(
+        "codex",
+        "[ \"$1\" = --version ] && exit 0\necho '{\"type\":\"turn.failed\",\"error\":{\"message\":\"You have hit your usage limit. Try again at 11:54 PM.\"}}'\nexit 1",
+    );
+    w.schedule(&[(1, "one.com", "codex")], "true");
+    let out = w.tick();
+    assert!(
+        out.contains("one.com :: weekly-improvement: limited"),
+        "{out}"
+    );
+    let sent = &w.sent("work-receipts")[0];
+    assert_eq!(sent["delivery_status"], "limited");
+    assert!(sent["retry_after"].as_str().unwrap().contains(":54:00"));
+    // The next check waits for the reset instead of building and asking again.
+    assert!(w
+        .tick()
+        .contains("AI plan out of usage; trying again after"));
+    assert_eq!(w.sent("next-improvement").len(), 1);
+}
+
+#[test]
 fn cloud_cannot_add_an_unapproved_site() {
     let w = World::new(&["one.com"]);
     w.schedule(&[(1, "one.com", "codex")], "true");

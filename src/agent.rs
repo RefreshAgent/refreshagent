@@ -80,10 +80,8 @@ pub fn command_for_adapter(
                 "--verbose",
                 "--permission-mode",
                 "acceptEdits",
-                // The run's time limit is the real bound. Reading a site takes many steps.
-                "--max-turns",
-                "80",
             ]);
+            // No step limit: the run's time limit bounds it.
         }
         "antigravity" | "agy" => {
             cmd.args(["-p", task]);
@@ -137,6 +135,97 @@ pub fn final_report(log: &Path) -> FinalReport {
         }
     }
     report
+}
+
+/// The agent's AI plan ran out of usage: its message, and when it resets if the message says.
+pub fn plan_limit(log: &Path) -> Option<(String, Option<chrono::DateTime<chrono::Utc>>)> {
+    let file = std::fs::File::open(log).ok()?;
+    let mut found = None;
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        // Only errors count: an agent may write about limits in ordinary work.
+        let message = match event["type"].as_str() {
+            Some("error") => event["message"].as_str(),
+            Some("turn.failed") => event["error"]["message"].as_str(),
+            Some("result") if event["is_error"] == true => event["result"].as_str(),
+            _ => None,
+        };
+        if let Some(text) = message.filter(|t| is_plan_limit(t)) {
+            found = Some((
+                text.chars().take(500).collect(),
+                reset_time(text, chrono::Local::now()),
+            ));
+        }
+    }
+    found
+}
+
+fn is_plan_limit(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "usage limit",
+        "hit your limit",
+        "limit reached",
+        "session limit",
+        "weekly limit",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
+/// Reads "|1766185200", "try again at 11:54 PM" or "resets 3am". A clock time is the next
+/// time it comes round on this computer.
+pub fn reset_time(
+    text: &str,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{Duration, NaiveTime, TimeZone};
+    if let Some(epoch) = text
+        .rsplit('|')
+        .next()
+        .and_then(|t| t.trim().parse::<i64>().ok())
+    {
+        return chrono::Utc.timestamp_opt(epoch, 0).single();
+    }
+    let lower = text.to_lowercase();
+    let after = ["try again at ", "resets at ", "resets "]
+        .iter()
+        .find_map(|key| lower.find(key).map(|i| &lower[i + key.len()..]))?;
+    let token: String = after
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ':' || *c == ' ' || "apm".contains(*c))
+        .collect();
+    let token = token.trim().replace(' ', "");
+    let (clock, pm) = if let Some(t) = token.strip_suffix("pm") {
+        (t, Some(true))
+    } else if let Some(t) = token.strip_suffix("am") {
+        (t, Some(false))
+    } else {
+        (token.as_str(), None)
+    };
+    let (hour, minute) = match clock.split_once(':') {
+        Some((h, m)) => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?),
+        None => (clock.parse::<u32>().ok()?, 0),
+    };
+    let hour = match pm {
+        Some(true) if hour < 12 => hour + 12,
+        Some(false) if hour == 12 => 0,
+        _ => hour,
+    };
+    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+    let mut at = now.date_naive().and_time(time);
+    if at <= now.naive_local() {
+        at += Duration::days(1);
+    }
+    Some(
+        now.timezone()
+            .from_local_datetime(&at)
+            .earliest()?
+            .with_timezone(&chrono::Utc),
+    )
 }
 
 // Every child gets a process group: timeout/cancellation kills descendants too.

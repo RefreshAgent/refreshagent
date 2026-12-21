@@ -71,6 +71,26 @@ enum Commands {
         #[command(subcommand)]
         action: Portfolio,
     },
+    /// Create, diagnose, or launch a thin local Portfolio HQ workspace for interactive BYO-AI sessions.
+    Hq {
+        #[command(subcommand)]
+        action: Option<HqAction>,
+        /// Portfolio HQ workspace directory (defaults to ~/portfolio-hq).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Custom portfolio manifest path (defaults to ~/.config/refreshagent/portfolio.toml).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Local interactive coding agent to launch: codex (default) or claude.
+        #[arg(long, default_value = "codex")]
+        agent: String,
+        /// Print the resolved launch command and allowed repos without starting the agent.
+        #[arg(long)]
+        dry_run: bool,
+        /// Additional arguments forwarded to the local coding agent.
+        #[arg(last = true)]
+        extra_args: Vec<String>,
+    },
     /// See whether scheduled jobs on this computer are working, and report them to RefreshAgent.
     Automations {
         #[command(subcommand)]
@@ -122,6 +142,31 @@ enum Commands {
         action: Service,
     },
 }
+#[derive(Subcommand)]
+enum HqAction {
+    /// Generate a thin, secret-free Portfolio HQ workspace from your portfolio manifest.
+    Init {
+        /// Target workspace directory (defaults to ~/portfolio-hq).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Custom portfolio manifest path (defaults to ~/.config/refreshagent/portfolio.toml).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Overwrite existing AGENTS.md and .gitignore templates.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check HQ workspace files, manifest, and local repository cleanliness.
+    Doctor {
+        /// Target workspace directory (defaults to ~/portfolio-hq).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Custom portfolio manifest path (defaults to ~/.config/refreshagent/portfolio.toml).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+}
+
 #[derive(Subcommand)]
 enum Service {
     Install {
@@ -391,6 +436,49 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Some(Commands::Hq {
+        action,
+        dir,
+        manifest,
+        agent,
+        dry_run,
+        extra_args,
+    }) = &cli.command
+    {
+        use refreshagent::hq;
+        match action {
+            Some(HqAction::Init {
+                dir: sub_dir,
+                manifest: sub_manifest,
+                force,
+            }) => {
+                hq::init(hq::InitOptions {
+                    dir: sub_dir.clone().or_else(|| dir.clone()),
+                    manifest: sub_manifest.clone().or_else(|| manifest.clone()),
+                    force: *force,
+                })?;
+            }
+            Some(HqAction::Doctor {
+                dir: sub_dir,
+                manifest: sub_manifest,
+            }) => {
+                hq::doctor(hq::DoctorOptions {
+                    dir: sub_dir.clone().or_else(|| dir.clone()),
+                    manifest: sub_manifest.clone().or_else(|| manifest.clone()),
+                })?;
+            }
+            None => {
+                hq::launch(hq::LaunchOptions {
+                    dir: dir.clone(),
+                    manifest: manifest.clone(),
+                    agent: agent.clone(),
+                    dry_run: *dry_run,
+                    extra_args: extra_args.clone(),
+                })?;
+            }
+        }
+        return Ok(());
+    }
     if let Some(Commands::Automations { action }) = &cli.command {
         use refreshagent::automations;
         match action {
@@ -631,6 +719,7 @@ fn main() -> Result<()> {
             Service::Status => service::manage(&root, "status")?,
             Service::Uninstall => service::manage(&root, "uninstall")?,
         },
+        Some(Commands::Hq { .. }) => unreachable!("handled above"),
     }
     Ok(())
 }

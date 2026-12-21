@@ -6,6 +6,7 @@ pub mod cloud;
 pub mod config;
 pub mod fleet;
 pub mod github;
+pub mod hq;
 pub mod portfolio;
 pub mod runner;
 pub mod scan;

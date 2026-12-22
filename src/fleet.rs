@@ -601,6 +601,14 @@ pub fn build_fleet_prompt(
         None if !allowed_paths.is_empty() => format!("Permitted paths: {:?}", allowed_paths),
         None => "Permitted paths: repository files only (no secrets or deployment config)".into(),
     };
+    let tools_note = if site.allowed_tools.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "- The owner allows these extra tools without asking: {}. Use them only to read evidence, build and test.\n",
+            site.allowed_tools.join(", ")
+        )
+    };
     // Search evidence gets its own section, so long receipts can never cut it off.
     let mut other = evidence.cloned().unwrap_or_else(|| serde_json::json!({}));
     let search = other
@@ -624,7 +632,8 @@ pub fn build_fleet_prompt(
          - Stay strictly within the permitted surface/paths for this workstream.\n\
          - Do not modify secrets, deployment credentials, or git history; do not commit or push (RefreshAgent handles delivery and receipt submission).\n\
          - RefreshAgent runs the repository's validation command after you finish. If a command or web request is refused, carry on without it.\n\
-         - If no worthwhile evidence-backed improvement exists, leave files untouched. Start your final message with the reason in one or two sentences: what you checked, and what was missing or blocked.\n\n\
+         - If no worthwhile evidence-backed improvement exists, leave files untouched. Start your final message with the reason in one or two sentences: what you checked, and what was missing or blocked.\n\
+         {}\n\
          {}\n{}",
         site.canonical_host,
         site.site_id,
@@ -637,6 +646,7 @@ pub fn build_fleet_prompt(
         surface_note,
         search,
         other,
+        tools_note,
         include_str!("../skills/information-gain.md"),
         include_str!("../skills/computed-knowledge.md")
     )
@@ -1166,6 +1176,7 @@ pub fn run_tick(path: Option<PathBuf>) -> Result<()> {
     let _lock = fleet_lock(&manifest_path)?;
 
     let outcome = (|| {
+        check_free_space(&runner::worktree_home()?, schedule.min_free_gb)?;
         let (api_url, api_key) = load_credentials(Some(&manifest.api_url), true, false)?;
         let pools = schedule.pools.clone();
         Fleet {
@@ -1200,6 +1211,24 @@ pub fn run_tick(path: Option<PathBuf>) -> Result<()> {
     fs::rename(tmp, state_path)?;
     if !ok {
         bail!("Scheduled check finished with errors.");
+    }
+    Ok(())
+}
+
+/// A full disk breaks builds halfway and can lose work, so stop before starting any.
+fn check_free_space(path: &Path, min_free_gb: u64) -> Result<()> {
+    // The worktree folder may not exist yet. Its nearest parent is on the same disk.
+    let existing = path
+        .ancestors()
+        .find(|p| p.exists())
+        .unwrap_or(Path::new("/"));
+    let free = fs2::available_space(existing)?;
+    if free < min_free_gb.saturating_mul(1 << 30) {
+        bail!(
+            "Only {} GB free on the disk with {}; scheduled runs need {min_free_gb} GB. Nothing was started.",
+            free >> 30,
+            existing.display()
+        );
     }
     Ok(())
 }
@@ -1676,7 +1705,13 @@ impl Fleet {
             pool_cfg.adapter,
             worktree.display()
         );
-        let cmd = agent::command_for_adapter(&pool_cfg.adapter, executable, worktree, &prompt)?;
+        let cmd = agent::command_for_adapter(
+            &pool_cfg.adapter,
+            executable,
+            worktree,
+            &prompt,
+            &site.allowed_tools,
+        )?;
         let ran = agent::execute(cmd, self.timeout, &run_dir.join("events.jsonl"), None);
         // An AI plan out of usage is not a failed run. Nothing was tried.
         if let Some((message, reset)) = agent::plan_limit(&run_dir.join("events.jsonl")) {
@@ -2086,16 +2121,72 @@ mutable = false
     }
 
     #[test]
+    fn free_space_check_stops_only_below_the_limit() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("not/created/yet");
+        assert!(check_free_space(&missing, 0).is_ok());
+        let err = check_free_space(&missing, u64::MAX).unwrap_err();
+        assert!(err.to_string().contains("Nothing was started"));
+    }
+
+    #[test]
+    fn only_narrow_tool_rules_reach_claude() {
+        let build = |rules: &[&str]| {
+            let rules: Vec<String> = rules.iter().map(|r| r.to_string()).collect();
+            agent::command_for_adapter(
+                "claude",
+                Path::new("claude"),
+                Path::new("/tmp"),
+                "hello",
+                &rules,
+            )
+        };
+        let args = |cmd: Command| -> Vec<String> {
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert!(!args(build(&[]).unwrap()).contains(&"--allowedTools".to_string()));
+        let ok = args(build(&["Bash(cargo test *)", "Bash(gh issue view *)", "WebFetch"]).unwrap());
+        assert_eq!(
+            ok[ok.len() - 4..],
+            [
+                "--allowedTools",
+                "Bash(cargo test *)",
+                "Bash(gh issue view *)",
+                "WebFetch"
+            ]
+        );
+        assert!(build(&["Bash(.venv/bin/python manage.py test *)"]).is_ok());
+        for bad in [
+            "Bash",
+            "Bash(*)",
+            "Bash(* test)",
+            "Bash(gh *)",
+            "Bash(cargo)",
+            "Bash(cargo test *),Bash",
+            "Bash(cargo test; curl x)",
+            "WebFetch(domain:a.com),Bash",
+            "Write",
+            "--dangerously-skip-permissions",
+        ] {
+            assert!(build(&[bad]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn adapter_rejects_arbitrary_command_names() {
         let dir = TempDir::new().unwrap();
-        let bad = agent::command_for_adapter("bash", Path::new("/bin/sh"), dir.path(), "rm -rf /");
+        let bad =
+            agent::command_for_adapter("bash", Path::new("/bin/sh"), dir.path(), "rm -rf /", &[]);
         assert!(bad.is_err());
 
-        let ok_codex = agent::command_for_adapter("codex", Path::new("codex"), dir.path(), "hello");
+        let ok_codex =
+            agent::command_for_adapter("codex", Path::new("codex"), dir.path(), "hello", &[]);
         assert!(ok_codex.is_ok());
 
         let ok_agy =
-            agent::command_for_adapter("antigravity", Path::new("agy"), dir.path(), "hello");
+            agent::command_for_adapter("antigravity", Path::new("agy"), dir.path(), "hello", &[]);
         assert!(ok_agy.is_ok());
     }
 
@@ -2110,6 +2201,7 @@ mutable = false
             detected_stack: "rust".into(),
             suggested_test_cmd: Some("cargo test".into()),
             match_reason: "exact".into(),
+            allowed_tools: vec![],
         };
         let lease = NextImprovementResponse {
             action: "execute_task".into(),

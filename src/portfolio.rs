@@ -107,6 +107,13 @@ pub struct ScheduleConfig {
     pub paused: bool,
     pub sites: Vec<i32>,
     pub pools: Vec<String>,
+    /// Start nothing when the disk has less free space than this. 0 turns the check off.
+    #[serde(default = "default_min_free_gb")]
+    pub min_free_gb: u64,
+}
+
+pub fn default_min_free_gb() -> u64 {
+    10
 }
 
 pub fn validate_delivery(delivery: &str) -> Result<()> {
@@ -156,6 +163,10 @@ pub struct MappedSite {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_test_cmd: Option<String>,
     pub match_reason: String,
+    /// Extra Claude Code tool rules for runs on this site, such as `Bash(cargo test *)`.
+    /// Only the user adds these, on this machine. Cloud cannot supply them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -582,6 +593,7 @@ pub fn map_site(site: &CloudSite, repo: &LocalRepoCandidate, reason: &str) -> Ma
         detected_stack: repo.detected_stack.clone(),
         suggested_test_cmd: repo.suggested_test_cmd.clone(),
         match_reason: reason.to_string(),
+        allowed_tools: vec![],
     }
 }
 
@@ -1015,6 +1027,7 @@ mod tests {
                 paused: false,
                 sites: vec![732],
                 pools: vec!["codex".into()],
+                min_free_gb: 10,
             }),
             pools: BTreeMap::from([(
                 "codex".to_string(),
@@ -1033,6 +1046,7 @@ mod tests {
                 detected_stack: "rust".into(),
                 suggested_test_cmd: Some("cargo test".into()),
                 match_reason: "exact site name match".into(),
+                allowed_tools: vec!["Bash(cargo test *)".into()],
             }],
         };
         let raw = toml::to_string_pretty(&m).unwrap();
@@ -1068,6 +1082,7 @@ mod tests {
             detected_stack: "node".into(),
             suggested_test_cmd: Some("npm run build".into()),
             match_reason: "x".into(),
+            allowed_tools: vec![],
         };
         assert_eq!(
             keep_saved_mapping(&saved, None).suggested_test_cmd,

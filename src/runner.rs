@@ -50,14 +50,18 @@ pub fn state_dir(root: &Path) -> Result<PathBuf> {
         .join("refreshagent"))
 }
 /// Where agents work. Outside `.git`, because some agents refuse to edit anything below it.
-pub fn new_worktree_path(root: &Path, id: &str) -> Result<PathBuf> {
+/// Where every run's worktree goes. It may not exist yet.
+pub fn worktree_home() -> Result<PathBuf> {
     let data = match std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
         Some(dir) if dir.is_absolute() => dir,
         _ => {
             PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local/share")
         }
     };
-    let dir = data.join("refreshagent/worktrees");
+    Ok(data.join("refreshagent/worktrees"))
+}
+pub fn new_worktree_path(root: &Path, id: &str) -> Result<PathBuf> {
+    let dir = worktree_home()?;
     fs::create_dir_all(&dir)?;
     // Every repository shares this folder, so its name keeps runs apart.
     let repo = root.canonicalize()?;

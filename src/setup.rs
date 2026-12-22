@@ -587,6 +587,10 @@ pub fn run(opts: SetupOptions) -> Result<()> {
     }
     let mut sites: Vec<i32> = plan.workstreams.iter().map(|w| w.site_id).collect();
     sites.dedup();
+    let min_free_gb = manifest
+        .schedule
+        .as_ref()
+        .map_or_else(portfolio::default_min_free_gb, |s| s.min_free_gb);
     manifest.schedule = Some(ScheduleConfig {
         approved_at: Utc::now().to_rfc3339(),
         delivery: opts.delivery.clone(),
@@ -594,6 +598,7 @@ pub fn run(opts: SetupOptions) -> Result<()> {
         paused: false,
         sites,
         pools: plan.pools.iter().map(|p| p.slug.clone()).collect(),
+        min_free_gb,
     });
     manifest.save(&path)?;
     service::install_portfolio(&path, false)

@@ -217,7 +217,7 @@ impl World {
     /// Approve the given (site id, pool) pairs and make all of them due.
     fn schedule(&self, work: &[(i32, &str, &str)], validation: &str) {
         let mut raw = format!(
-            "version = 1\ngenerated_at = \"x\"\napi_url = \"{}\"\nworkspace_root = \"/\"\n[schedule]\napproved_at = \"x\"\ndelivery = \"review\"\ntimeout_minutes = 5\nsites = {:?}\npools = [\"codex\", \"claude-code\"]\n[pools.codex]\nadapter = \"codex\"\n[pools.claude-code]\nadapter = \"claude\"\n",
+            "version = 1\ngenerated_at = \"x\"\napi_url = \"{}\"\nworkspace_root = \"/\"\n[schedule]\napproved_at = \"x\"\ndelivery = \"review\"\ntimeout_minutes = 5\nmin_free_gb = 0\nsites = {:?}\npools = [\"codex\", \"claude-code\"]\n[pools.codex]\nadapter = \"codex\"\n[pools.claude-code]\nadapter = \"claude\"\n",
             self.url,
             work.iter().map(|w| w.0).collect::<Vec<_>>()
         );
@@ -530,6 +530,20 @@ fn a_plan_out_of_usage_waits_for_its_reset_without_a_failed_run() {
         .tick()
         .contains("AI plan out of usage; trying again after"));
     assert_eq!(w.sent("next-improvement").len(), 1);
+}
+
+#[test]
+fn a_nearly_full_disk_starts_nothing() {
+    let w = World::new(&["one.com"]);
+    w.schedule(&[(1, "one.com", "codex")], "true");
+    let raw = fs::read_to_string(w.manifest()).unwrap();
+    fs::write(
+        w.manifest(),
+        raw.replace("min_free_gb = 0", "min_free_gb = 1000000000"),
+    )
+    .unwrap();
+    assert!(w.tick().contains("Nothing was started"));
+    assert!(w.sent("next-improvement").is_empty());
 }
 
 #[test]

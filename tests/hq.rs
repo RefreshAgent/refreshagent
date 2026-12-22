@@ -35,6 +35,7 @@ fn hq_init_doctor_and_dry_run_launch_work_with_fixture_repos() {
             paused: false,
             sites: vec![101],
             pools: vec!["codex".to_string()],
+            min_free_gb: 10,
         }),
         pools: BTreeMap::new(),
         sites: vec![
@@ -47,6 +48,7 @@ fn hq_init_doctor_and_dry_run_launch_work_with_fixture_repos() {
                 detected_stack: "rust".to_string(),
                 suggested_test_cmd: Some("cargo test".to_string()),
                 match_reason: "fixture".to_string(),
+                allowed_tools: vec![],
             },
             MappedSite {
                 site_id: 102,
@@ -57,6 +59,7 @@ fn hq_init_doctor_and_dry_run_launch_work_with_fixture_repos() {
                 detected_stack: "node".to_string(),
                 suggested_test_cmd: Some("npm test".to_string()),
                 match_reason: "fixture".to_string(),
+                allowed_tools: vec![],
             },
         ],
     };

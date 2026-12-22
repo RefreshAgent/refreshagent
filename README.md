@@ -170,6 +170,17 @@ hold = ["src/billing/**"]
 Autopilot needs the GitHub CLI signed in. Use `--delivery pull_request` to merge yourself, or
 `review` to keep changes on this computer.
 
+Scheduled Claude Code runs can edit files but not run commands. To let a site's runs build, test or
+read more evidence, add narrow rules to that site in `portfolio.toml`. Broad rules such as `Bash`
+or `Bash(gh *)` are refused, and Cloud cannot add any:
+
+```toml
+allowed_tools = ["Bash(cargo test *)", "Bash(gh issue view *)", "WebFetch"]
+```
+
+No scheduled run starts with less than 10 GB of free disk space. Change `min_free_gb` under
+`[schedule]`, or set it to 0 to turn the check off.
+
 Runs use isolated Git worktrees in `~/.local/share/refreshagent/worktrees` (or under
 `$XDG_DATA_HOME`). They are outside `.git` because some agents refuse to edit files there.
 The original checkout remains available. Run history contains the worktree,

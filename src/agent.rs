@@ -63,7 +63,7 @@ fn validate_tool_rule(rule: &str) -> Result<()> {
         .strip_prefix("Bash(")
         .and_then(|r| r.strip_suffix(')'))
         .is_some_and(|c| {
-            c.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            c.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '.')
                 && c.split_whitespace().nth(1).is_some_and(|w| w != "*")
                 && !c.contains(['(', ')', ',', ';', '&', '|', '`', '$', '<', '>', '\n'])
         });

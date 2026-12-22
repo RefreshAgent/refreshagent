@@ -2157,6 +2157,7 @@ mutable = false
                 "WebFetch"
             ]
         );
+        assert!(build(&["Bash(.venv/bin/python manage.py test *)"]).is_ok());
         for bad in [
             "Bash",
             "Bash(*)",
